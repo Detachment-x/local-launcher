@@ -477,6 +477,7 @@ mod win32_ipc {
         ext_status: u32,
     }
 
+    #[link(name = "user32")]
     extern "system" {
         fn FindWindowW(class_name: *const u16, window_name: *const u16) -> HWND;
         fn RegisterClassExW(cls: *const WndClassExW) -> u16;

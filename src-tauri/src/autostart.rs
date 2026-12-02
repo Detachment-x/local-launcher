@@ -19,6 +19,7 @@ mod win32 {
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const VALUE_NAME: &str = "LocalLauncher";
 
+    #[link(name = "advapi32")]
     extern "system" {
         fn RegOpenKeyExW(
             hkey: isize,

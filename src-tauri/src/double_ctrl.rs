@@ -47,6 +47,7 @@ struct Msg {
     l_private: u32,
 }
 
+#[link(name = "user32")]
 extern "system" {
     fn SetWindowsHookExW(id_hook: i32, lpfn: usize, hmod: HINSTANCE, thread_id: u32) -> isize;
     fn CallNextHookEx(hhk: isize, n_code: i32, wparam: usize, lparam: isize) -> isize;

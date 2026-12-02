@@ -237,6 +237,121 @@ mod tests {
         assert_eq!(url_encode("a b"), "a%20b");
     }
 
+    fn unique_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("local-launcher-config-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn defaults_are_complete() {
+        // W-CFG-01: every default field, exactly as shipped.
+        let cfg = Config::default();
+        assert_eq!(cfg.hotkey, "Ctrl+Ctrl");
+        assert_eq!(cfg.max_results, 30);
+        assert!(cfg.hide_on_blur);
+        assert!(!cfg.autostart);
+        assert!(!cfg.show_tray);
+        assert_eq!(cfg.default_search, "local");
+        assert!(!cfg.remember_last_query);
+        assert!(cfg.everything_ipc);
+        assert!(!cfg.walk_fallback_enabled);
+        assert!(cfg.walk_roots.is_empty());
+        assert!(cfg.double_ctrl_enabled);
+        assert_eq!(cfg.double_ctrl_interval_ms, 500);
+    }
+
+    #[test]
+    fn missing_file_returns_default_and_creates_nothing() {
+        // W-CFG-03: a missing file is not an error and stays missing.
+        let dir = unique_test_dir("missing");
+        let path = dir.join("config.json");
+        assert!(!path.exists());
+        let cfg: Config = load_json_or_default(&path);
+        assert_eq!(cfg.hotkey, "Ctrl+Ctrl");
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_file_is_backed_up_and_default_used() {
+        // W-CFG-04: corrupt JSON is renamed aside, defaults are used.
+        let dir = unique_test_dir("corrupt");
+        let path = dir.join("config.json");
+        std::fs::write(&path, "{not json").unwrap();
+        let cfg: Config = load_json_or_default(&path);
+        assert_eq!(cfg.hotkey, "Ctrl+Ctrl");
+        assert!(!path.exists(), "corrupt file must be moved away");
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("config.corrupt-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "expected one backup file, got {backups:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(&backups[0])).unwrap(),
+            "{not json"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_file_returns_default() {
+        // W-CFG-05: an empty file is corrupt JSON too, same path as W-CFG-04.
+        let dir = unique_test_dir("empty");
+        let path = dir.join("config.json");
+        std::fs::write(&path, "").unwrap();
+        let cfg: Config = load_json_or_default(&path);
+        assert_eq!(cfg.hotkey, "Ctrl+Ctrl");
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn url_encode_extended() {
+        // W-CFG-09: reserved and non-ASCII bytes are %XX, uppercase hex.
+        assert_eq!(url_encode("&"), "%26");
+        assert_eq!(url_encode("="), "%3D");
+        assert_eq!(url_encode("?"), "%3F");
+        assert_eq!(url_encode("#"), "%23");
+        assert_eq!(url_encode("/"), "%2F");
+        assert_eq!(url_encode("中"), "%E4%B8%AD");
+        assert_eq!(url_encode("a b/c"), "a%20b%2Fc");
+    }
+
+    #[test]
+    fn search_engine_url_for_trims_and_encodes() {
+        // W-CFG-10: the query is trimmed, then percent-encoded into %s.
+        let e = SearchEngine {
+            trigger: "bd".into(),
+            name: "search".into(),
+            url_template: "https://example.test/?q=%s".into(),
+            enabled: true,
+        };
+        assert_eq!(
+            e.url_for("  hello world  "),
+            "https://example.test/?q=hello%20world"
+        );
+    }
+
+    #[test]
+    fn save_json_roundtrip_creates_parent_dirs() {
+        // W-CFG-11: saving creates missing parent dirs; load reads it back.
+        let dir = unique_test_dir("save");
+        let path = dir.join("nested").join("deep").join("config.json");
+        let mut cfg = Config::default();
+        cfg.max_results = 7;
+        cfg.hotkey = "Ctrl+Space".to_string();
+        save_json(&path, &cfg).unwrap();
+        assert!(path.is_file());
+        let back: Config = load_json_or_default(&path);
+        assert_eq!(back.max_results, 7);
+        assert_eq!(back.hotkey, "Ctrl+Space");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn new_fields_default_safely_on_old_config_files() {
         // Old data/config.json files lack the new fields; they must

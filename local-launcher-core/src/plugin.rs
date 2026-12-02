@@ -389,4 +389,194 @@ mod tests {
         let m = manifest("p", "python", "nope.py");
         assert!(matches!(mgr.run(&m, "t", "", "t"), PluginOutcome::Failed(_)));
     }
+
+    fn write_manifest(dir: &std::path::Path, id: &str, body: &str) {
+        let d = dir.join(id);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("manifest.json"), body).unwrap();
+    }
+
+    fn good_manifest_json(id: &str) -> String {
+        format!(
+            r#"{{"id": "{id}", "name": "{id}", "entry": "{id}.py", "runtime": "python", "triggers": ["{id}"]}}"#
+        )
+    }
+
+    #[test]
+    fn scan_skips_bad_manifest_and_loads_good() {
+        // W-PLG-02: a bad manifest is reported and skipped; a folder
+        // with no manifest is skipped silently; good plugins still load.
+        let dir = std::env::temp_dir().join("local-launcher-test-plugin-scan");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_manifest(&dir, "bad", "{not json");
+        write_manifest(&dir, "empty", "{}");
+        let no_manifest = dir.join("nomanifest");
+        std::fs::create_dir_all(&no_manifest).unwrap();
+        std::fs::write(no_manifest.join("x.py"), b"print('hi')\n").unwrap();
+        write_manifest(&dir, "good", &good_manifest_json("good"));
+        std::fs::write(dir.join("good").join("good.py"), b"print('[]')\n").unwrap();
+
+        let mut mgr = PluginManager::new(dir.clone());
+        let errors = mgr.scan();
+        assert_eq!(errors.len(), 2, "errors: {errors:?}");
+        assert!(errors.iter().any(|e| e.contains("bad")));
+        assert!(errors.iter().any(|e| e.contains("empty")));
+        assert_eq!(mgr.manifests.len(), 1);
+        assert_eq!(mgr.manifests[0].id, "good");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_enabled_toggles() {
+        // W-PLG-04: disabling hides the plugin from enabled(); unknown
+        // ids return false.
+        let dir = std::env::temp_dir().join("local-launcher-test-plugin-enabled");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_manifest(&dir, "good", &good_manifest_json("good"));
+        std::fs::write(dir.join("good").join("good.py"), b"print('[]')\n").unwrap();
+
+        let mut mgr = PluginManager::new(dir.clone());
+        assert!(mgr.scan().is_empty());
+        assert_eq!(mgr.enabled().len(), 1);
+        assert!(mgr.set_enabled("good", false));
+        assert!(mgr.enabled().is_empty());
+        assert!(mgr.set_enabled("good", true));
+        assert_eq!(mgr.enabled().len(), 1);
+        assert!(!mgr.set_enabled("nope", false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_json_output_fails() {
+        // W-PLG-06: stdout that is not JSON rows is a failure, not a crash.
+        let dir = std::env::temp_dir().join("local-launcher-test-plugin-badjson");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("p")).unwrap();
+        std::fs::write(dir.join("p").join("p.py"), b"print('this is not json')\n").unwrap();
+        let mgr = PluginManager::new(dir.clone());
+        let m = manifest("p", "python", "p.py");
+        match mgr.run(&m, "t", "", "t") {
+            PluginOutcome::Failed(e) => assert!(e.contains("invalid JSON"), "error: {e}"),
+            PluginOutcome::Rows(_) => panic!("expected failure"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_timeout_kills_child() {
+        // W-PLG-07: a plugin that sleeps past the 3 s default timeout is
+        // killed and reported as timed out.
+        let dir = std::env::temp_dir().join("local-launcher-test-plugin-timeout");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("p")).unwrap();
+        std::fs::write(dir.join("p").join("p.py"), b"import time\ntime.sleep(10)\n").unwrap();
+        let mgr = PluginManager::new(dir.clone());
+        assert_eq!(mgr.timeout, Duration::from_secs(3));
+        let m = manifest("p", "python", "p.py");
+        let start = std::time::Instant::now();
+        match mgr.run(&m, "t", "", "t") {
+            PluginOutcome::Failed(e) => assert!(e.contains("timed out"), "error: {e}"),
+            PluginOutcome::Rows(_) => panic!("expected timeout failure"),
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed.as_secs_f64() >= 2.9 && elapsed.as_secs_f64() < 6.0,
+            "timeout should fire near 3 s, took {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_crash_isolated() {
+        // W-PLG-08: a crashing plugin fails, and the next plugin still runs.
+        let dir = std::env::temp_dir().join("local-launcher-test-plugin-crash");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("crash")).unwrap();
+        std::fs::write(
+            dir.join("crash").join("crash.py"),
+            b"import sys\nsys.stderr.write('boom\\n')\nsys.exit(1)\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("ok")).unwrap();
+        std::fs::write(
+            dir.join("ok").join("ok.py"),
+            b"import sys, json\njson.load(sys.stdin)\nprint(json.dumps([{\"title\": \"ok\"}]))\n",
+        )
+        .unwrap();
+        let mgr = PluginManager::new(dir.clone());
+        let crash = manifest("crash", "python", "crash.py");
+        match mgr.run(&crash, "t", "", "t") {
+            PluginOutcome::Failed(e) => {
+                assert!(e.contains("exited with error"), "error: {e}");
+                assert!(e.contains("boom"), "error: {e}");
+            }
+            PluginOutcome::Rows(_) => panic!("expected failure"),
+        }
+        let ok = manifest("ok", "python", "ok.py");
+        match mgr.run(&ok, "t", "", "t") {
+            PluginOutcome::Rows(rows) => assert_eq!(rows[0].title, "ok"),
+            PluginOutcome::Failed(e) => panic!("good plugin failed after crash: {e}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notes_plugin_writes_only_own_data_dir() {
+        // W-PLG-11: the shipped notes plugin stores notes only under its
+        // own data dir; nothing is written elsewhere in the plugins root.
+        let project_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let src = project_root.join("plugins").join("notes");
+        let dir = std::env::temp_dir().join("local-launcher-test-plugin-notes");
+        let _ = std::fs::remove_dir_all(&dir);
+        let dest = dir.join("notes");
+        std::fs::create_dir_all(&dest).unwrap();
+        for f in ["manifest.json", "notes.py"] {
+            let content = std::fs::read(src.join(f)).unwrap();
+            std::fs::write(dest.join(f), content).unwrap();
+        }
+        let mut mgr = PluginManager::new(dir.clone());
+        assert!(mgr.scan().is_empty());
+        let m = mgr.manifests.iter().find(|m| m.id == "notes").unwrap().clone();
+        match mgr.run(&m, "note", "add hello-test", "note add hello-test") {
+            PluginOutcome::Rows(rows) => assert_eq!(rows[0].title, "已记下"),
+            PluginOutcome::Failed(e) => panic!("notes plugin failed: {e}"),
+        }
+        let store = dest.join("data").join("notes.json");
+        assert!(store.is_file(), "notes store missing: {}", store.display());
+        assert!(
+            std::fs::read_to_string(&store).unwrap().contains("hello-test"),
+            "store: {}",
+            std::fs::read_to_string(&store).unwrap()
+        );
+        // Nothing else was created in the plugins root.
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["notes"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_runtime_fails() {
+        // W-PLG-12: a runtime the core does not know fails the run.
+        // NOTE: the current implementation falls through to executing
+        // the entry directly (the same path as runtime "exe"), so this
+        // test only pins that a non-executable entry fails; it does
+        // not prove the runtime name was rejected up front.
+        let dir = std::env::temp_dir().join("local-launcher-test-plugin-unknown-rt");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("p")).unwrap();
+        std::fs::write(dir.join("p").join("p.py"), b"print('hi')\n").unwrap();
+        let mgr = PluginManager::new(dir.clone());
+        let m = manifest("p", "ruby", "p.py");
+        assert!(matches!(mgr.run(&m, "t", "", "t"), PluginOutcome::Failed(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

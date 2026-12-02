@@ -143,4 +143,74 @@ mod tests {
         r.register_keyword(k);
         assert!(r.lookup("bd").is_none());
     }
+
+    fn plugin(trigger: &str, enabled: bool) -> PluginManifest {
+        PluginManifest {
+            id: trigger.into(),
+            name: trigger.into(),
+            version: "1.0.0".into(),
+            author: "test".into(),
+            enabled,
+            triggers: vec![trigger.into()],
+            entry: "p.py".into(),
+            runtime: "python".into(),
+            description: String::new(),
+            network: false,
+            permissions: vec![],
+        }
+    }
+
+    #[test]
+    fn register_plugin_lookup() {
+        // W-REG-02: a registered plugin is found by its trigger.
+        let mut r = Registry::new();
+        assert!(r.register_plugin(plugin("calc", true)));
+        assert!(matches!(r.lookup("calc"), Some(TriggerTarget::Plugin(_))));
+        assert!(matches!(r.lookup("CALC"), Some(TriggerTarget::Plugin(_))));
+    }
+
+    #[test]
+    fn keyword_plugin_conflict_first_wins() {
+        // W-REG-03: keyword vs plugin on the same trigger.
+        let mut r = Registry::new();
+        assert!(r.register_keyword(kw("calc")));
+        assert!(!r.register_plugin(plugin("calc", true)));
+        assert_eq!(r.conflicts.len(), 1);
+        assert_eq!(r.conflicts[0].trigger, "calc");
+        assert!(matches!(r.lookup("calc"), Some(TriggerTarget::Keyword(_))));
+        // And the other way round: plugin first, keyword second.
+        let mut r2 = Registry::new();
+        assert!(r2.register_plugin(plugin("calc", true)));
+        assert!(!r2.register_keyword(kw("calc")));
+        assert_eq!(r2.conflicts.len(), 1);
+        assert!(matches!(r2.lookup("calc"), Some(TriggerTarget::Plugin(_))));
+    }
+
+    #[test]
+    fn plugin_plugin_conflict_first_wins() {
+        // W-REG-03: two plugins on the same trigger.
+        let mut r = Registry::new();
+        assert!(r.register_plugin(plugin("calc", true)));
+        assert!(!r.register_plugin(plugin("calc", true)));
+        assert_eq!(r.conflicts.len(), 1);
+        assert_eq!(r.len(), 1);
+    }
+
+    #[test]
+    fn disabled_plugin_is_skipped() {
+        // W-REG-04: a disabled plugin never registers its triggers.
+        let mut r = Registry::new();
+        assert!(r.register_plugin(plugin("calc", false)));
+        assert!(r.lookup("calc").is_none());
+        assert!(r.conflicts.is_empty());
+        assert_eq!(r.len(), 0);
+    }
+
+    #[test]
+    fn lookup_missing_returns_none() {
+        // W-REG-05: unknown triggers (and the empty string) miss.
+        let r = Registry::new();
+        assert!(r.lookup("nope").is_none());
+        assert!(r.lookup("").is_none());
+    }
 }

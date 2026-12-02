@@ -598,3 +598,55 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hotkey_valid_combinations() {
+        // W-TAU-09: single combinations parse; "Ctrl+Ctrl" cannot be
+        // expressed as one shortcut and must return None (it is handled
+        // by the double-Ctrl hook instead).
+        assert!(parse_hotkey("Ctrl+Space").is_some());
+        assert!(parse_hotkey("Alt+X").is_some());
+        assert!(parse_hotkey("Shift+Tab").is_some());
+        assert!(parse_hotkey("Ctrl+F5").is_some());
+        assert!(parse_hotkey("ctrl+space").is_some());
+        assert!(parse_hotkey("Ctrl+Ctrl").is_none());
+    }
+
+    #[test]
+    fn parse_hotkey_invalid_returns_none() {
+        // W-TAU-09: garbage input returns None instead of panicking.
+        assert!(parse_hotkey("").is_none());
+        assert!(parse_hotkey("Foo+Bar").is_none());
+        assert!(parse_hotkey("Ctrl+").is_none());
+        assert!(parse_hotkey("Ctrl+F13").is_none());
+    }
+
+    #[test]
+    fn build_search_follows_config() {
+        // Supports W-TAU-04 (the search-rebuild half): the search
+        // service is rebuilt from the config, IPC off means no IPC
+        // backend, walk on means a fallback exists.
+        let mut config = Config::default();
+        let svc = AppCore::build_search(&config, None);
+        assert!(svc.ipc.is_some());
+        assert!(svc.fallback.is_none());
+
+        config.everything_ipc = false;
+        let svc = AppCore::build_search(&config, None);
+        assert!(svc.ipc.is_none());
+
+        config.walk_fallback_enabled = true;
+        config.walk_roots = vec!["C:\\work".to_string()];
+        let svc = AppCore::build_search(&config, None);
+        assert!(svc.fallback.is_some());
+
+        // Empty walk roots fall back to the user home directory.
+        config.walk_roots = vec![];
+        let svc = AppCore::build_search(&config, None);
+        assert!(svc.fallback.is_some());
+    }
+}

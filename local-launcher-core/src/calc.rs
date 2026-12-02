@@ -247,31 +247,80 @@ mod tests {
 
     #[test]
     fn basic_arithmetic() {
+        // W-CALC-01: precedence and parentheses.
         assert_eq!(eval("6+6").unwrap(), 12.0);
         assert_eq!(eval("2*3+4").unwrap(), 10.0);
+        assert_eq!(eval("2+3*4").unwrap(), 14.0);
         assert_eq!(eval("(1+2)*3").unwrap(), 9.0);
+        // W-CALC-02: division and modulo, including float modulo.
         assert_eq!(eval("10/4").unwrap(), 2.5);
         assert_eq!(eval("10%3").unwrap(), 1.0);
+        assert_eq!(eval("10.5%3").unwrap(), 1.5);
+        // W-CALC-03: power is right-associative.
         assert_eq!(eval("2^10").unwrap(), 1024.0);
+        assert_eq!(eval("2^3^2").unwrap(), 512.0);
+        // W-CALC-04: unary minus and nested parentheses.
         assert_eq!(eval("-5+3").unwrap(), -2.0);
+        assert_eq!(eval("-(2+3)").unwrap(), -5.0);
+        assert_eq!(eval("((1+2))").unwrap(), 3.0);
+        // W-CALC-06: scientific notation.
         assert_eq!(eval("1e3+1").unwrap(), 1001.0);
+        assert_eq!(eval("1.5e-3").unwrap(), 0.0015);
     }
 
     #[test]
     fn functions_and_constants() {
+        // W-CALC-05: every function and constant.
         assert_eq!(eval("sqrt(16)").unwrap(), 4.0);
+        assert_eq!(eval("sin(0)").unwrap(), 0.0);
+        assert_eq!(eval("cos(0)").unwrap(), 1.0);
+        assert_eq!(eval("tan(0)").unwrap(), 0.0);
+        assert_eq!(eval("log(1)").unwrap(), 0.0);
         assert_eq!(eval("abs(0-7)").unwrap(), 7.0);
+        assert_eq!(eval("round(2.5)").unwrap(), 3.0);
+        // W-CALC-06: pi and e.
         assert!((eval("pi").unwrap() - std::f64::consts::PI).abs() < 1e-12);
+        assert!((eval("e").unwrap() - std::f64::consts::E).abs() < 1e-12);
     }
 
     #[test]
     fn errors_are_errors() {
+        // W-CALC-08: division / modulo by zero, including computed zero.
         assert!(eval("1/0").is_err());
+        assert!(eval("1%0").is_err());
+        assert!(eval("1/(2-2)").is_err());
+        assert!(eval("1/0").unwrap_err().contains("division by zero"));
+        assert!(eval("1%0").unwrap_err().contains("modulo by zero"));
+        // W-CALC-09: out-of-domain function calls.
         assert!(eval("sqrt(0-1)").is_err());
+        assert!(eval("log(0)").is_err());
+        assert!(eval("log(0-1)").is_err());
+        // W-CALC-10: syntax errors never panic.
         assert!(eval("abc").is_err());
         assert!(eval("6+").is_err());
         assert!(eval("(1+2").is_err());
         assert!(eval("").is_err());
+        assert!(eval("6++").is_err());
+        assert!(eval("1..2").is_err());
+        assert!(eval("2^^3").is_err());
+    }
+
+    #[test]
+    fn non_finite_results_are_errors() {
+        // W-CALC-11: overflow to infinity is an error, not a result.
+        let e = eval("1e308*10").unwrap_err();
+        assert!(e.contains("not finite"), "unexpected error: {e}");
+        let e = eval("2^1024").unwrap_err();
+        assert!(e.contains("not finite"), "unexpected error: {e}");
+    }
+
+    #[test]
+    fn unknown_names_are_errors() {
+        // W-CALC-12: unknown function / constant names.
+        let e = eval("foo(1)").unwrap_err();
+        assert!(e.contains("unknown name"), "unexpected error: {e}");
+        let e = eval("xyz").unwrap_err();
+        assert!(e.contains("unknown name"), "unexpected error: {e}");
     }
 
     #[test]

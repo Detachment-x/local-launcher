@@ -159,7 +159,37 @@ pub fn dispatch(ctx: &DispatchContext<'_>, input: &str) -> DispatchOutcome {
 mod tests {
     use super::*;
     use crate::config::{Config, Keyword, KeywordKind};
-    use crate::search::SearchService;
+    use crate::plugin::PluginManifest;
+    use crate::search::{SearchService, WalkBackend};
+
+    fn plugin_manifest(id: &str, trigger: &str, entry: &str) -> PluginManifest {
+        PluginManifest {
+            id: id.into(),
+            name: id.into(),
+            version: "1.0.0".into(),
+            author: "test".into(),
+            enabled: true,
+            triggers: vec![trigger.into()],
+            entry: entry.into(),
+            runtime: "python".into(),
+            description: String::new(),
+            network: false,
+            permissions: vec![],
+        }
+    }
+
+    fn walk_dir(name: &str, files: &[&str], dirs: &[&str]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("local-launcher-dispatch-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for d in dirs {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        for f in files {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        dir
+    }
 
     fn ctx_fixture() -> (Config, Registry, PluginManager, SearchService) {
         let config = Config::default();
@@ -253,6 +283,236 @@ mod tests {
             }
             other => panic!("unexpected outcome: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_tab_separator() {
+        // W-DSP-02: a tab separates trigger and args like a space.
+        let p = parse_input("bd\thello");
+        assert_eq!(p.trigger.as_deref(), Some("bd"));
+        assert_eq!(p.args, "hello");
+    }
+
+    #[test]
+    fn parse_trims_extra_spaces() {
+        // W-DSP-04: leading/trailing space and runs of spaces collapse.
+        let p = parse_input("  bd   hello  ");
+        assert_eq!(p.trigger.as_deref(), Some("bd"));
+        assert_eq!(p.args, "hello");
+    }
+
+    #[test]
+    fn empty_input_returns_no_rows() {
+        // W-DSP-05: empty / blank input produces no rows and no action.
+        let (config, registry, plugins, search) = ctx_fixture();
+        let ctx = DispatchContext {
+            config: &config,
+            registry: &registry,
+            plugins: &plugins,
+            search: &search,
+            default_web_search: None,
+        };
+        for input in ["", "   "] {
+            match dispatch(&ctx, input) {
+                DispatchOutcome::Rows(rows) => assert!(rows.is_empty()),
+                other => panic!("empty input should give empty rows, got: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn keyword_three_action_kinds() {
+        // W-DSP-07: Url / Program / Text keywords map to distinct actions.
+        let config = Config::default();
+        let mut registry = Registry::new();
+        registry.register_keyword(Keyword {
+            trigger: "run".into(),
+            name: "run".into(),
+            kind: KeywordKind::Program,
+            target: "notepad.exe".into(),
+            browser: None,
+            enabled: true,
+        });
+        registry.register_keyword(Keyword {
+            trigger: "say".into(),
+            name: "say".into(),
+            kind: KeywordKind::Text,
+            target: "hello".into(),
+            browser: None,
+            enabled: true,
+        });
+        let plugins = PluginManager::new(std::env::temp_dir().join("local-launcher-none"));
+        let search = SearchService::new(None, None, None);
+        let ctx = DispatchContext {
+            config: &config,
+            registry: &registry,
+            plugins: &plugins,
+            search: &search,
+            default_web_search: None,
+        };
+        match dispatch(&ctx, "run a.txt") {
+            DispatchOutcome::Action(RowAction::RunCommand { command }) => {
+                assert_eq!(command, "notepad.exe a.txt")
+            }
+            other => panic!("expected RunCommand, got: {other:?}"),
+        }
+        match dispatch(&ctx, "say hi") {
+            DispatchOutcome::Action(RowAction::CopyText { text }) => {
+                assert_eq!(text, "hello hi")
+            }
+            other => panic!("expected CopyText, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plugin_failure_becomes_row() {
+        // W-DSP-08: a failing plugin becomes one failure row, not a panic.
+        let config = Config::default();
+        let mut registry = Registry::new();
+        registry.register_plugin(plugin_manifest("bad", "bad", "nope.py"));
+        let plugins = PluginManager::new(std::env::temp_dir().join("local-launcher-none"));
+        let search = SearchService::new(None, None, None);
+        let ctx = DispatchContext {
+            config: &config,
+            registry: &registry,
+            plugins: &plugins,
+            search: &search,
+            default_web_search: None,
+        };
+        match dispatch(&ctx, "bad arg") {
+            DispatchOutcome::Rows(rows) => {
+                assert_eq!(rows.len(), 1);
+                assert!(rows[0].title.contains("bad:"), "title: {}", rows[0].title);
+                assert!(rows[0].title.contains("entry not found"), "title: {}", rows[0].title);
+            }
+            other => panic!("expected failure rows, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn overlong_arithmetic_falls_through() {
+        // W-DSP-12: an expression over 200 chars ending in `=` is not
+        // treated as arithmetic; it falls through to local search.
+        let (config, registry, plugins, search) = ctx_fixture();
+        let ctx = DispatchContext {
+            config: &config,
+            registry: &registry,
+            plugins: &plugins,
+            search: &search,
+            default_web_search: None,
+        };
+        let input = format!("{}1=", "1+".repeat(150));
+        assert!(input.len() > 200);
+        match dispatch(&ctx, &input) {
+            DispatchOutcome::Rows(rows) => {
+                assert!(rows.iter().all(|r| r.kind != "calc"));
+            }
+            other => panic!("expected rows, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn default_web_search_opens_url() {
+        // W-DSP-13: default_search=web with an engine opens the URL.
+        let (mut config, registry, plugins, search) = ctx_fixture();
+        config.default_search = "web".to_string();
+        let ctx = DispatchContext {
+            config: &config,
+            registry: &registry,
+            plugins: &plugins,
+            search: &search,
+            default_web_search: Some("https://example.test/?q=%s".into()),
+        };
+        match dispatch(&ctx, "somefile") {
+            DispatchOutcome::Action(RowAction::OpenUrl { url }) => {
+                assert_eq!(url, "https://example.test/?q=somefile")
+            }
+            other => panic!("expected OpenUrl, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn default_web_without_engine_falls_back() {
+        // W-DSP-14: default_search=web but no engine falls back to local
+        // search (here: the degraded guidance row), never panics.
+        let (mut config, registry, plugins, search) = ctx_fixture();
+        config.default_search = "web".to_string();
+        let ctx = DispatchContext {
+            config: &config,
+            registry: &registry,
+            plugins: &plugins,
+            search: &search,
+            default_web_search: None,
+        };
+        match dispatch(&ctx, "somefile") {
+            DispatchOutcome::Rows(rows) => {
+                assert_eq!(rows.len(), 1);
+                assert!(rows[0].title.contains("暂不可用"));
+            }
+            other => panic!("expected rows, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn local_search_hit_becomes_rows() {
+        // W-DSP-15: a file hit becomes an OpenPath row (kind "double")
+        // with folder + copy secondary actions; a dir hit is "single".
+        let dir = walk_dir("hits", &["hello-report.txt", "other.log"], &["hello-dir"]);
+        let config = Config::default();
+        let registry = Registry::new();
+        let plugins = PluginManager::new(std::env::temp_dir().join("local-launcher-none"));
+        let search = SearchService::new(None, None, Some(WalkBackend::new(vec![dir.clone()])));
+        let ctx = DispatchContext {
+            config: &config,
+            registry: &registry,
+            plugins: &plugins,
+            search: &search,
+            default_web_search: None,
+        };
+        let rows = match dispatch(&ctx, "hello") {
+            DispatchOutcome::Rows(rows) => rows,
+            other => panic!("expected rows, got: {other:?}"),
+        };
+        assert_eq!(rows.len(), 2, "rows: {rows:?}");
+        let file = rows.iter().find(|r| r.title == "hello-report.txt").unwrap();
+        assert_eq!(file.kind, "double");
+        assert!(matches!(file.action, RowAction::OpenPath { .. }));
+        assert_eq!(file.secondary_actions.len(), 2);
+        assert!(matches!(
+            file.secondary_actions[0],
+            RowAction::OpenContainingFolder { .. }
+        ));
+        assert!(matches!(file.secondary_actions[1], RowAction::CopyText { .. }));
+        let folder = rows.iter().find(|r| r.title == "hello-dir").unwrap();
+        assert_eq!(folder.kind, "single");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_results_cap() {
+        // W-DSP-17: max_results caps the rows even when more files match.
+        let files: Vec<&str> = vec![
+            "hit-00.txt", "hit-01.txt", "hit-02.txt", "hit-03.txt", "hit-04.txt",
+            "hit-05.txt", "hit-06.txt", "hit-07.txt", "hit-08.txt", "hit-09.txt",
+        ];
+        let dir = walk_dir("cap", &files, &[]);
+        let mut config = Config::default();
+        config.max_results = 5;
+        let registry = Registry::new();
+        let plugins = PluginManager::new(std::env::temp_dir().join("local-launcher-none"));
+        let search = SearchService::new(None, None, Some(WalkBackend::new(vec![dir.clone()])));
+        let ctx = DispatchContext {
+            config: &config,
+            registry: &registry,
+            plugins: &plugins,
+            search: &search,
+            default_web_search: None,
+        };
+        match dispatch(&ctx, "hit") {
+            DispatchOutcome::Rows(rows) => assert_eq!(rows.len(), 5),
+            other => panic!("expected rows, got: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -55,10 +55,44 @@ extern "system" {
     fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
 }
 
-struct DoubleCtrlState {
-    app: Option<AppHandle>,
+/// Pure double-press state machine, extracted so the timing rule is
+/// unit-testable without a Windows hook: a fresh Ctrl key-down counts
+/// as the second press only if the previous press was within
+/// `interval` and Ctrl was released in between (holding Ctrl down
+/// never counts twice). No keystrokes are recorded.
+#[derive(Debug, Default)]
+struct DoublePress {
     last_press: Option<Instant>,
     ctrl_down: bool,
+}
+
+impl DoublePress {
+    /// Feed a fresh key-down. Returns true when this press completes a
+    /// double press. On a toggle the stored press time is deliberately
+    /// left at the first press (the hook's long-standing behaviour):
+    /// a third quick press toggles again.
+    fn key_down(&mut self, now: Instant, interval: Duration) -> bool {
+        if self.ctrl_down {
+            return false;
+        }
+        self.ctrl_down = true;
+        if let Some(last) = self.last_press {
+            if now.duration_since(last) <= interval {
+                return true;
+            }
+        }
+        self.last_press = Some(now);
+        false
+    }
+
+    fn key_up(&mut self) {
+        self.ctrl_down = false;
+    }
+}
+
+struct DoubleCtrlState {
+    app: Option<AppHandle>,
+    press: DoublePress,
     interval: Duration,
 }
 
@@ -68,8 +102,7 @@ fn state() -> &'static Mutex<DoubleCtrlState> {
     STATE.get_or_init(|| {
         Mutex::new(DoubleCtrlState {
             app: None,
-            last_press: None,
-            ctrl_down: false,
+            press: DoublePress::default(),
             interval: Duration::from_millis(500),
         })
     })
@@ -93,24 +126,23 @@ unsafe extern "system" fn hook_proc(n_code: i32, wparam: usize, lparam: isize) -
             let mut st = state().lock().unwrap();
             match wparam {
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
-                    if !st.ctrl_down {
-                        st.ctrl_down = true;
-                        let now = Instant::now();
-                        if let Some(last) = st.last_press {
-                            if now.duration_since(last) <= st.interval {
-                                if let Some(app) = st.app.clone() {
-                                    // Drop the lock before touching the window.
-                                    drop(st);
-                                    toggle_window(&app);
-                                    return CallNextHookEx(0, n_code, wparam, lparam);
-                                }
-                            }
+                    let now = Instant::now();
+                    let interval = st.interval;
+                    if st.press.key_down(now, interval) {
+                        if let Some(app) = st.app.clone() {
+                            // Drop the lock before touching the window.
+                            drop(st);
+                            toggle_window(&app);
+                            return CallNextHookEx(0, n_code, wparam, lparam);
                         }
-                        st.last_press = Some(now);
+                        // No app attached yet (not reachable via
+                        // spawn_double_ctrl): treat this press as the new
+                        // reference time, matching the old fall-through.
+                        st.press.last_press = Some(now);
                     }
                 }
                 WM_KEYUP | WM_SYSKEYUP => {
-                    st.ctrl_down = false;
+                    st.press.key_up();
                 }
                 _ => {}
             }
@@ -127,8 +159,7 @@ pub fn spawn_double_ctrl(app: AppHandle, interval_ms: u64) {
         let mut st = state().lock().unwrap();
         st.app = Some(app);
         st.interval = Duration::from_millis(interval_ms.max(100).min(2000));
-        st.last_press = None;
-        st.ctrl_down = false;
+        st.press = DoublePress::default();
     }
     std::thread::spawn(|| unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
@@ -161,4 +192,62 @@ pub fn spawn_double_ctrl(app: AppHandle, interval_ms: u64) {
         }
         let _ = UnhookWindowsHookEx(hook);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press_at(base: Instant, delta_ms: u64) -> Instant {
+        base + Duration::from_millis(delta_ms)
+    }
+
+    #[test]
+    fn double_press_within_interval_toggles() {
+        // W-DCT-01: two fresh presses within the interval toggle;
+        // at exactly the interval it still counts (<=), past it not.
+        let interval = Duration::from_millis(500);
+        for (delta_ms, expected) in [
+            (0, true),
+            (100, true),
+            (500, true),
+            (501, false),
+            (1000, false),
+        ] {
+            let mut p = DoublePress::default();
+            let t0 = Instant::now();
+            assert!(!p.key_down(t0, interval), "first press must not toggle");
+            p.key_up();
+            assert_eq!(
+                p.key_down(press_at(t0, delta_ms), interval),
+                expected,
+                "delta {delta_ms} ms"
+            );
+        }
+        // A longer configured interval accepts a 600 ms gap.
+        let mut p = DoublePress::default();
+        let t0 = Instant::now();
+        assert!(!p.key_down(t0, Duration::from_millis(1000)));
+        p.key_up();
+        assert!(p.key_down(press_at(t0, 600), Duration::from_millis(1000)));
+    }
+
+    #[test]
+    fn holding_ctrl_does_not_count_twice() {
+        // W-DCT-02: key-down while Ctrl is already down is ignored;
+        // only a fresh press after key-up can complete the double.
+        let interval = Duration::from_millis(500);
+        let mut p = DoublePress::default();
+        let t0 = Instant::now();
+        assert!(!p.key_down(t0, interval));
+        // Still held down: repeated key-down events do nothing.
+        assert!(!p.key_down(press_at(t0, 100), interval));
+        assert!(!p.key_down(press_at(t0, 200), interval));
+        p.key_up();
+        assert!(p.key_down(press_at(t0, 300), interval));
+        // Preserved hook behaviour: a third quick press toggles again
+        // (the stored time stays at the first press).
+        p.key_up();
+        assert!(p.key_down(press_at(t0, 400), interval));
+    }
 }

@@ -363,6 +363,16 @@ pub mod everything_ipc {
             assert!(parse_list2(&[0u8; 10]).is_err());
             assert!(parse_list2(&[0u8; 20]).unwrap().is_empty());
         }
+
+        #[test]
+        fn parse_list2_empty_header_is_ok() {
+            // W-SRCH-05: a valid header claiming zero items is an empty
+            // result, not an error. (A zero-length buffer is still an
+            // error: it has no header at all.)
+            assert!(parse_list2(&[0u8; 20]).unwrap().is_empty());
+            assert!(parse_list2(&[]).is_err());
+            assert!(parse_list2(&[0u8; 19]).is_err());
+        }
     }
 }
 
@@ -957,6 +967,43 @@ impl SearchService {
 mod tests {
     use super::*;
 
+    /// Write a fake `es` executable: a shell script on Unix, a batch
+    /// file on Windows (both print the given lines, one path per line).
+    /// This keeps the CLI-backend tests runnable on both platforms.
+    fn write_fake_es(dir: &std::path::Path, stem: &str, lines: &[&str]) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let path = dir.join(format!("{stem}.bat"));
+            let mut body = String::from("@echo off\r\n");
+            for l in lines {
+                body.push_str(&format!("echo {l}\r\n"));
+            }
+            std::fs::write(&path, body).unwrap();
+            path
+        }
+        #[cfg(not(windows))]
+        {
+            let path = dir.join(stem);
+            let mut body = String::from("#!/bin/sh\n");
+            for l in lines {
+                body.push_str(&format!("echo {l}\n"));
+            }
+            std::fs::write(&path, body).unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+            }
+            path
+        }
+    }
+
+    fn unique_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("local-launcher-search-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn walk_backend_matches_by_name() {
         let dir = std::env::temp_dir().join("local-launcher-walk-test");
@@ -982,16 +1029,8 @@ mod tests {
     fn service_falls_back_to_cli_when_ipc_unavailable() {
         // On Linux the IPC backend is never available, so the CLI
         // backend (fake es) must be used instead.
-        let dir = std::env::temp_dir().join("local-launcher-es-test2");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("es");
-        std::fs::write(&script, "#!/bin/sh\necho /tmp/a.txt\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755));
-        }
+        let dir = unique_test_dir("es-fallback");
+        let script = write_fake_es(&dir, "es", &["/tmp/a.txt"]);
         let svc = SearchService::new(
             Some(EverythingIpcBackend::new()),
             Some(EverythingCliBackend::new(script)),
@@ -1005,23 +1044,88 @@ mod tests {
 
     #[test]
     fn cli_backend_parses_fake_es() {
-        // A fake es.exe (shell script) proves the parsing logic without
-        // needing a real Everything install.
-        let dir = std::env::temp_dir().join("local-launcher-es-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("es");
-        std::fs::write(&script, "#!/bin/sh\necho /tmp/a.txt\necho /tmp/b.txt\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755));
-        }
+        // A fake es.exe proves the parsing logic without needing a real
+        // Everything install; blank lines are skipped.
+        let dir = unique_test_dir("es-parse");
+        let script = write_fake_es(&dir, "es", &["/tmp/a.txt", "", "/tmp/b.txt"]);
         let b = EverythingCliBackend::new(script);
         assert!(b.available());
         let hits = b.query("a", 10).unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].name, "a.txt");
+        assert_eq!(hits[1].name, "b.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn ipc_detect_is_false_without_everything() {
+        // W-SRCH-07 (non-Windows branch): without a running Everything
+        // there is no IPC window, so detect() is false and never blocks.
+        // The Windows branch needs a real Windows machine and is not
+        // asserted here; on CI Windows runners Everything is not
+        // installed either, so the same holds there in practice.
+        assert!(!EverythingIpcBackend::detect());
+        assert!(!EverythingIpcBackend::new().available());
+    }
+
+    #[test]
+    fn cli_backend_missing_exe_fails() {
+        // W-SRCH-11: a missing es.exe is unavailable, and a query
+        // fails instead of panicking.
+        let dir = unique_test_dir("es-missing");
+        let b = EverythingCliBackend::new(dir.join("no-such-es"));
+        assert!(!b.available());
+        assert!(b.query("a", 10).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_backend_nonzero_exit_fails() {
+        // W-SRCH-11: an es.exe that exits non-zero fails the query.
+        let dir = unique_test_dir("es-exit1");
+        let script = write_fake_es(&dir, "es-fail", &[]);
+        // Replace the body with a failing command on each platform.
+        #[cfg(windows)]
+        std::fs::write(&script, "@echo off\r\nexit /b 1\r\n").unwrap();
+        #[cfg(not(windows))]
+        std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+        let b = EverythingCliBackend::new(script);
+        assert!(b.available());
+        assert!(b.query("a", 10).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn degraded_status_message_names_both_exits() {
+        // W-SRCH-15: with no backend, status() names both ways out:
+        // start your own Everything, or enable the walk fallback.
+        let svc = SearchService::new(None, None, None);
+        match svc.status() {
+            BackendStatus::Degraded { message } => {
+                assert!(message.contains("启动你自己的"), "message: {message}");
+                assert!(message.contains("自建索引兜底"), "message: {message}");
+            }
+            other => panic!("expected Degraded, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn service_query_respects_max() {
+        // W-SRCH-16: max caps the hits even when more files match.
+        let dir = unique_test_dir("query-max");
+        for i in 0..10 {
+            std::fs::write(dir.join(format!("hit-{i:02}.txt")), b"x").unwrap();
+        }
+        let svc = SearchService::new(
+            None,
+            None,
+            Some(WalkBackend::new(vec![dir.clone()])),
+        );
+        let hits = svc.query("hit", 5).unwrap();
+        assert_eq!(hits.len(), 5);
+        let hits = svc.query("hit", 30).unwrap();
+        assert_eq!(hits.len(), 10);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

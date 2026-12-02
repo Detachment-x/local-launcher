@@ -1,0 +1,1 @@
+{"author":"skeleton","description":"记一句短文字，存在插件自己的 data 目录里，纯本机","enabled":true,"entry":"notes.py","id":"notes","name":"记事本","network":false,"permissions":["write_own_data_dir"],"runtime":"python","triggers":["note"],"version":"1.0.0"}

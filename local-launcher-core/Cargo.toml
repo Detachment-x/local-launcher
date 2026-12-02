@@ -1,0 +1,15 @@
+[package]
+name = "local-launcher-core"
+version = "0.1.0"
+edition = "2021"
+description = "Core library for a local launcher: trigger dispatch, local search backend abstraction, script-plugin runner. No networking, no telemetry."
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# NOTE: no Windows-only dependencies in the core crate. The Everything IPC
+# path (spec §5.2 option ②) is documented in search.rs::ipc_notes and is
+# a later step; v1 uses the user's own es.exe (CLI) instead, so the core
+# stays buildable and testable on any platform.

@@ -1,0 +1,1 @@
+[{"browser":null,"enabled":true,"name":"网页搜索","target":"https://www.baidu.com/s?wd=%s","trigger":"bd","type":"url"}]

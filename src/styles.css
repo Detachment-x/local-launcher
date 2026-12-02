@@ -1,0 +1,60 @@
+/* Own design for the local launcher. Not copied from any program. */
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: "Microsoft YaHei", "Segoe UI", sans-serif;
+  background: #1e1e1e;
+  color: #e8e8e8;
+}
+main { padding: 16px 20px; }
+.input-row { display: flex; gap: 8px; align-items: center; }
+#query {
+  flex: 1;
+  font-size: 28px;
+  padding: 10px 14px;
+  border: 1px solid #555;
+  border-radius: 8px;
+  background: #2b2b2b;
+  color: #fff;
+  outline: none;
+}
+#query:focus { border-color: #4da3ff; }
+#mode {
+  font-size: 13px;
+  color: #aaa;
+  border: 1px solid #555;
+  border-radius: 6px;
+  padding: 4px 8px;
+}
+button {
+  font-size: 14px;
+  padding: 8px 14px;
+  border: 1px solid #555;
+  border-radius: 6px;
+  background: #333;
+  color: #eee;
+  cursor: pointer;
+}
+button:hover { background: #444; }
+.status { min-height: 20px; font-size: 13px; color: #ffb454; margin: 6px 0; }
+#results { list-style: none; margin: 0; padding: 0; max-height: 420px; overflow-y: auto; }
+#results li {
+  padding: 10px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+#results li.selected { background: #2f5b8f; }
+#results li .title { font-size: 16px; }
+#results li .subtitle { font-size: 12px; color: #aaa; margin-top: 2px; word-break: break-all; }
+.hint { margin-top: 10px; font-size: 12px; color: #888; }
+#settings-view h1 { font-size: 20px; }
+#settings-view h2 { font-size: 15px; margin-top: 20px; }
+#settings-view label { display: block; margin: 8px 0; font-size: 14px; }
+#settings-view input[type="text"], #settings-view input[type="number"], #settings-view select {
+  padding: 4px 8px; font-size: 14px; background: #2b2b2b; color: #fff;
+  border: 1px solid #555; border-radius: 4px;
+}
+.note { font-size: 13px; color: #aaa; }
+#plugin-list { list-style: none; padding: 0; }
+#plugin-list li { margin: 6px 0; font-size: 14px; }
+.file-label { cursor: pointer; }

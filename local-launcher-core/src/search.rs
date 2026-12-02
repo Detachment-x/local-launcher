@@ -1,0 +1,1027 @@
+//! Local search backends (spec §5).
+//!
+//! Priority (all local-only, no HTTP/ETP servers, no bundled Everything):
+//! 1. Everything via local IPC (window messages, spec §5.2 option ②):
+//!    `EVERYTHING_IPC_QUERY2W` to the running Everything instance.
+//!    This is the primary path on Windows.
+//! 2. Everything via the user's own `es.exe` command-line tool.
+//! 3. Self-built index: a plain directory walk over configured roots
+//!    (only when the user explicitly enables the fallback in settings).
+//!
+//! Everything IPC is implemented here with raw Win32 FFI (no extra
+//! crate, no SDK DLL) following Everything's public IPC documentation
+//! (`everything_ipc.h`): QUERY2 is 7 DWORDs (packed) + the UTF-16
+//! search string; the reply is LIST2 (5 DWORDs) + items, with item
+//! data laid out in request-flag bit order.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::process::Command;
+
+/// One local file/folder hit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileHit {
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum SearchError {
+    BackendUnavailable(String),
+    QueryFailed(String),
+}
+
+impl std::fmt::Display for SearchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SearchError::BackendUnavailable(m) => write!(f, "backend unavailable: {m}"),
+            SearchError::QueryFailed(m) => write!(f, "query failed: {m}"),
+        }
+    }
+}
+
+/// What the search UI should show about backend health.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum BackendStatus {
+    Ready { backend: String },
+    /// No backend available: show this guidance row, not an error popup.
+    Degraded { message: String },
+}
+
+/// Everything IPC wire format (QUERY2W / LIST2), platform-independent
+/// so the encoding and reply parsing are unit-testable on any OS.
+/// The Windows transport itself lives in `EverythingIpcBackend`.
+pub mod everything_ipc {
+    use super::FileHit;
+
+    /// dwData for a QUERY2W (unicode) WM_COPYDATA message.
+    pub const IPC_COPYDATA_QUERY2W: u32 = 18;
+    /// Window class of Everything's taskbar-notification (IPC) window.
+    pub const EVERYTHING_IPC_WNDCLASS: &str = "EVERYTHING_TASKBAR_NOTIFICATION";
+    /// Fallback class: an Everything search window.
+    pub const EVERYTHING_SEARCH_WNDCLASS: &str = "EVERYTHING";
+
+    // Request flags (QUERY2, bit order = item-data layout order).
+    pub const REQ_NAME: u32 = 0x0000_0001;
+    pub const REQ_PATH: u32 = 0x0000_0002;
+    pub const REQ_FULL_PATH_AND_NAME: u32 = 0x0000_0004;
+    pub const REQ_EXTENSION: u32 = 0x0000_0008;
+    pub const REQ_SIZE: u32 = 0x0000_0010;
+    pub const REQ_DATE_CREATED: u32 = 0x0000_0020;
+    pub const REQ_DATE_MODIFIED: u32 = 0x0000_0040;
+    pub const REQ_DATE_ACCESSED: u32 = 0x0000_0080;
+    pub const REQ_ATTRIBUTES: u32 = 0x0000_0100;
+    pub const REQ_FILE_LIST_FILE_NAME: u32 = 0x0000_0200;
+    pub const REQ_RUN_COUNT: u32 = 0x0000_0400;
+    pub const REQ_DATE_RUN: u32 = 0x0000_0800;
+    pub const REQ_DATE_RECENTLY_CHANGED: u32 = 0x0000_1000;
+    pub const REQ_HIGHLIGHTED_NAME: u32 = 0x0000_2000;
+    pub const REQ_HIGHLIGHTED_PATH: u32 = 0x0000_4000;
+    pub const REQ_HIGHLIGHTED_FULL_PATH_AND_NAME: u32 = 0x0000_8000;
+
+    /// Request flags this client asks for: name, path, size.
+    pub const OUR_REQUEST_FLAGS: u32 = REQ_NAME | REQ_PATH | REQ_SIZE;
+
+    pub const ITEM_FOLDER: u32 = 0x0000_0001;
+    pub const ITEM_DRIVE: u32 = 0x0000_0002;
+
+    /// QUERY2 struct: 7 DWORDs, `#pragma pack(1)`, followed by the
+    /// UTF-16 search string (with terminating NUL).
+    #[repr(C, packed(1))]
+    #[derive(Debug, Clone, Copy)]
+    pub struct IpcQuery2 {
+        pub reply_hwnd: u32,
+        pub reply_copydata_message: u32,
+        pub search_flags: u32,
+        pub offset: u32,
+        pub max_results: u32,
+        pub request_flags: u32,
+        pub sort_type: u32,
+    }
+
+    /// Build the WM_COPYDATA payload for a QUERY2W query.
+    /// `reply_hwnd` is our reply window; `reply_copydata_message` is 0,
+    /// so the reply arrives as WM_COPYDATA with dwData == 0.
+    pub fn build_query2_bytes(reply_hwnd: u32, query: &str, max_results: u32) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(28 + query.len() * 2 + 2);
+        for v in [
+            reply_hwnd,
+            0u32, // reply_copydata_message
+            0u32, // search_flags: default matching
+            0u32, // offset
+            max_results,
+            OUR_REQUEST_FLAGS,
+            0u32, // sort_type: Everything's default sort
+        ] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut units: Vec<u16> = query.encode_utf16().collect();
+        units.push(0);
+        for u in units {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        buf
+    }
+
+    fn read_u32(data: &[u8], off: usize) -> Result<u32, String> {
+        data.get(off..off + 4)
+            .ok_or_else(|| "truncated IPC reply".to_string())
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_u64(data: &[u8], off: usize) -> Result<u64, String> {
+        data.get(off..off + 8)
+            .ok_or_else(|| "truncated IPC reply".to_string())
+            .map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+
+    /// Read one IPC string at `*cursor`, advancing past it.
+    /// Everything stores LIST2 strings length-prefixed (DWORD byte
+    /// length including the terminating NUL, then UTF-16 units); older
+    /// builds store plain NUL-terminated UTF-16. Both are accepted:
+    /// the length-prefixed form is tried first and validated, then the
+    /// NUL-terminated form.
+    fn read_ipc_string(data: &[u8], cursor: &mut usize) -> Result<String, String> {
+        if *cursor + 2 > data.len() {
+            return Err("truncated IPC string".to_string());
+        }
+        // Length-prefixed attempt.
+        if *cursor + 4 <= data.len() {
+            let n = read_u32(data, *cursor)? as usize;
+            if n >= 2 && n % 2 == 0 && n <= 32768 && *cursor + 4 + n <= data.len() {
+                let span = &data[*cursor + 4..*cursor + 4 + n];
+                let units: Vec<u16> = span
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                if units.last() == Some(&0) {
+                    let text = String::from_utf16_lossy(&units[..units.len() - 1]);
+                    *cursor += 4 + n;
+                    return Ok(text);
+                }
+            }
+            // Length in characters (not bytes) variant.
+            if n >= 1 && n <= 16384 && *cursor + 4 + n * 2 <= data.len() {
+                let span = &data[*cursor + 4..*cursor + 4 + n * 2];
+                let units: Vec<u16> = span
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                if units.last() == Some(&0) {
+                    let text = String::from_utf16_lossy(&units[..units.len() - 1]);
+                    *cursor += 4 + n * 2;
+                    return Ok(text);
+                }
+            }
+        }
+        // NUL-terminated fallback.
+        let mut units = Vec::new();
+        let mut off = *cursor;
+        loop {
+            if off + 2 > data.len() {
+                return Err("unterminated IPC string".to_string());
+            }
+            let u = u16::from_le_bytes([data[off], data[off + 1]]);
+            off += 2;
+            if u == 0 {
+                break;
+            }
+            units.push(u);
+        }
+        *cursor = off;
+        Ok(String::from_utf16_lossy(&units))
+    }
+
+    /// Parse a LIST2 reply buffer into file hits.
+    /// Layout: 5 DWORDs (totitems, numitems, offset, request_flags,
+    /// sort_type), then numitems × {flags, data_offset} (8 bytes each),
+    /// then packed item data in request-flag bit order.
+    pub fn parse_list2(data: &[u8]) -> Result<Vec<FileHit>, String> {
+        if data.len() < 20 {
+            return Err("IPC reply too short".to_string());
+        }
+        let numitems = read_u32(data, 4)? as usize;
+        let request_flags = read_u32(data, 12)?;
+        if numitems > 1_000_000 {
+            return Err("IPC reply claims too many items".to_string());
+        }
+        let mut hits = Vec::new();
+        for i in 0..numitems {
+            let item_off = 20 + i * 8;
+            if item_off + 8 > data.len() {
+                return Err("truncated IPC item list".to_string());
+            }
+            let flags = read_u32(data, item_off)?;
+            let data_offset = read_u32(data, item_off + 4)? as usize;
+            let mut cursor = data_offset;
+            let mut name = String::new();
+            let mut path = String::new();
+            let mut size: u64 = 0;
+            // Walk the requested fields in bit order.
+            for bit in 0..16u32 {
+                let flag = 1u32 << bit;
+                if request_flags & flag == 0 {
+                    continue;
+                }
+                match flag {
+                    REQ_NAME | REQ_PATH | REQ_FULL_PATH_AND_NAME | REQ_EXTENSION
+                    | REQ_FILE_LIST_FILE_NAME | REQ_HIGHLIGHTED_NAME
+                    | REQ_HIGHLIGHTED_PATH | REQ_HIGHLIGHTED_FULL_PATH_AND_NAME => {
+                        let s = read_ipc_string(data, &mut cursor)?;
+                        match flag {
+                            REQ_NAME => name = s,
+                            REQ_PATH => path = s,
+                            REQ_FULL_PATH_AND_NAME => {
+                                // Full path includes the name; split it.
+                                if let Some(pos) = s.rfind('\\') {
+                                    path = s[..pos].to_string();
+                                    name = s[pos + 1..].to_string();
+                                } else {
+                                    name = s;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    REQ_SIZE => {
+                        size = read_u64(data, cursor)?;
+                        cursor += 8;
+                    }
+                    REQ_DATE_CREATED | REQ_DATE_MODIFIED | REQ_DATE_ACCESSED
+                    | REQ_DATE_RUN | REQ_DATE_RECENTLY_CHANGED => {
+                        cursor += 8; // FILETIME, not needed for a hit
+                    }
+                    REQ_ATTRIBUTES | REQ_RUN_COUNT => {
+                        cursor += 4;
+                    }
+                    _ => {}
+                }
+            }
+            if name.is_empty() && path.is_empty() {
+                continue;
+            }
+            let is_dir = flags & ITEM_FOLDER != 0;
+            let full_path = if path.is_empty() {
+                name.clone()
+            } else if path.ends_with('\\') {
+                format!("{path}{name}")
+            } else {
+                format!("{path}\\{name}")
+            };
+            hits.push(FileHit {
+                name,
+                path: full_path,
+                size,
+                is_dir,
+            });
+        }
+        Ok(hits)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn push_str_len_prefixed(buf: &mut Vec<u8>, s: &str) {
+            let units: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+            let byte_len = (units.len() * 2) as u32;
+            buf.extend_from_slice(&byte_len.to_le_bytes());
+            for u in units {
+                buf.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+
+        fn make_list2() -> Vec<u8> {
+            // One folder item: name "Docs", path "C:\\Users\\xu", size 0.
+            // Item data starts after header (20) + 1 item entry (8) = 28.
+            let mut buf = Vec::new();
+            for v in [1u32, 1, 0, OUR_REQUEST_FLAGS, 0] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in [ITEM_FOLDER, 28u32] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            push_str_len_prefixed(&mut buf, "Docs");
+            push_str_len_prefixed(&mut buf, "C:\\Users\\xu");
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf
+        }
+
+        #[test]
+        fn query2_bytes_layout() {
+            let b = build_query2_bytes(0x1234, "ab", 30);
+            assert_eq!(b.len(), 28 + 3 * 2);
+            assert_eq!(u32::from_le_bytes(b[0..4].try_into().unwrap()), 0x1234);
+            assert_eq!(u32::from_le_bytes(b[16..20].try_into().unwrap()), 30);
+            assert_eq!(
+                u32::from_le_bytes(b[20..24].try_into().unwrap()),
+                OUR_REQUEST_FLAGS
+            );
+            assert_eq!(u16::from_le_bytes(b[28..30].try_into().unwrap()), b'a' as u16);
+        }
+
+        #[test]
+        fn parse_list2_length_prefixed() {
+            let hits = parse_list2(&make_list2()).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].name, "Docs");
+            assert_eq!(hits[0].path, "C:\\Users\\xu\\Docs");
+            assert!(hits[0].is_dir);
+        }
+
+        #[test]
+        fn parse_list2_nul_terminated() {
+            // Same item, but strings stored without a length prefix.
+            let mut buf = Vec::new();
+            for v in [1u32, 1, 0, OUR_REQUEST_FLAGS, 0] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in [0u32, 28u32] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for s in ["note.txt", "D:\\work"] {
+                for u in s.encode_utf16().chain(std::iter::once(0)) {
+                    buf.extend_from_slice(&u.to_le_bytes());
+                }
+            }
+            buf.extend_from_slice(&1234u64.to_le_bytes());
+            let hits = parse_list2(&buf).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].name, "note.txt");
+            assert_eq!(hits[0].path, "D:\\work\\note.txt");
+            assert_eq!(hits[0].size, 1234);
+            assert!(!hits[0].is_dir);
+        }
+
+        #[test]
+        fn parse_list2_rejects_garbage() {
+            assert!(parse_list2(&[0u8; 10]).is_err());
+            assert!(parse_list2(&[0u8; 20]).unwrap().is_empty());
+        }
+    }
+}
+
+/// A local search backend.
+pub trait SearchBackend: Send + Sync {
+    fn name(&self) -> &'static str;
+    /// Cheap availability check (does not run a query).
+    fn available(&self) -> bool;
+    fn query(&self, query: &str, max: usize) -> Result<Vec<FileHit>, SearchError>;
+}
+
+/// Everything via local IPC (window messages) to the user's own
+/// running Everything instance. No DLL, no network, no HTTP/ETP.
+#[derive(Debug, Clone, Copy)]
+pub struct EverythingIpcBackend {
+    /// How long to wait for Everything's reply.
+    pub timeout: std::time::Duration,
+}
+
+impl Default for EverythingIpcBackend {
+    fn default() -> Self {
+        EverythingIpcBackend {
+            timeout: std::time::Duration::from_secs(5),
+        }
+    }
+}
+
+impl EverythingIpcBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cheap check: is Everything's IPC window present?
+    /// (No query is sent.) On non-Windows, always false.
+    pub fn detect() -> bool {
+        #[cfg(windows)]
+        {
+            win32_ipc::everything_window_present()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win32_ipc {
+    //! Raw Win32 FFI for the Everything IPC transport.
+    //! Only compiled on Windows; the wire format lives in
+    //! `everything_ipc` and is tested on any platform.
+    use super::everything_ipc;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    pub const WM_COPYDATA: u32 = 0x004A;
+    const PM_REMOVE: u32 = 0x0001;
+    const HWND_MESSAGE: isize = -3;
+    const MSGFLT_ALLOW: u32 = 1;
+
+    type HWND = isize;
+    type HINSTANCE = isize;
+
+    #[repr(C)]
+    struct CopyDataStruct {
+        dw_data: usize,
+        cb_data: u32,
+        lp_data: *const u8,
+    }
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: HWND,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt_x: i32,
+        pt_y: i32,
+        l_private: u32,
+    }
+
+    #[repr(C)]
+    struct WndClassExW {
+        cb_size: u32,
+        style: u32,
+        wnd_proc: usize,
+        cls_extra: i32,
+        wnd_extra: i32,
+        instance: HINSTANCE,
+        icon: isize,
+        cursor: isize,
+        background: isize,
+        menu_name: *const u16,
+        class_name: *const u16,
+        icon_sm: isize,
+    }
+
+    #[repr(C)]
+    struct ChangeFilterStruct {
+        cb_size: u32,
+        ext_status: u32,
+    }
+
+    extern "system" {
+        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> HWND;
+        fn RegisterClassExW(cls: *const WndClassExW) -> u16;
+        fn CreateWindowExW(
+            ex_style: u32,
+            class_name: *const u16,
+            window_name: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: HWND,
+            menu: isize,
+            instance: HINSTANCE,
+            param: *const core::ffi::c_void,
+        ) -> HWND;
+        fn DestroyWindow(hwnd: HWND) -> i32;
+        fn DefWindowProcW(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn SendMessageW(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn PeekMessageW(msg: *mut Msg, hwnd: HWND, min: u32, max: u32, remove: u32) -> i32;
+        fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
+        fn ChangeWindowMessageFilterEx(
+            hwnd: HWND,
+            msg: u32,
+            action: u32,
+            filter: *mut ChangeFilterStruct,
+        ) -> i32;
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Bytes of the most recent IPC reply, copied inside the window
+    /// procedure (the COPYDATA buffer is only valid during handling).
+    static REPLY: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
+
+    unsafe extern "system" fn reply_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        _wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        if msg == WM_COPYDATA {
+            let cds = &*(lparam as *const CopyDataStruct);
+            if cds.dw_data == 0 {
+                let bytes =
+                    std::slice::from_raw_parts(cds.lp_data, cds.cb_data as usize).to_vec();
+                if let Some(m) = REPLY.get() {
+                    *m.lock().unwrap() = Some(bytes);
+                }
+            }
+            return 1;
+        }
+        DefWindowProcW(hwnd, msg, _wparam, lparam)
+    }
+
+    /// Run one IPC query on this thread: create a message-only reply
+    /// window, send QUERY2W, pump messages until the reply arrives or
+    /// the deadline passes. Must be called from a dedicated thread (the
+    /// caller spawns one per query).
+    pub fn everything_window_present() -> bool {
+        unsafe {
+            let c1 = wide(everything_ipc::EVERYTHING_IPC_WNDCLASS);
+            if FindWindowW(c1.as_ptr(), std::ptr::null()) != 0 {
+                return true;
+            }
+            let c2 = wide(everything_ipc::EVERYTHING_SEARCH_WNDCLASS);
+            FindWindowW(c2.as_ptr(), std::ptr::null()) != 0
+        }
+    }
+
+    pub fn run_ipc_query(query: &str, max_results: u32, timeout: Duration) -> Result<Vec<u8>, String> {
+        let _ = REPLY.get_or_init(|| Mutex::new(None));
+        if let Some(m) = REPLY.get() {
+            *m.lock().unwrap() = None;
+        }
+        let class_name = wide("LocalLauncherEverythingReply");
+        let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let cls = WndClassExW {
+            cb_size: std::mem::size_of::<WndClassExW>() as u32,
+            style: 0,
+            wnd_proc: reply_wnd_proc as *const () as usize,
+            cls_extra: 0,
+            wnd_extra: 0,
+            instance,
+            icon: 0,
+            cursor: 0,
+            background: 0,
+            menu_name: std::ptr::null(),
+            class_name: class_name.as_ptr(),
+            icon_sm: 0,
+        };
+        unsafe {
+            // Ignore failure: the class may already be registered.
+            RegisterClassExW(&cls);
+            let reply_hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                0,
+                instance,
+                std::ptr::null(),
+            );
+            if reply_hwnd == 0 {
+                return Err("无法创建 Everything IPC 回复窗口".to_string());
+            }
+            // Let WM_COPYDATA through UIPI if Everything runs elevated.
+            let mut filter = ChangeFilterStruct {
+                cb_size: std::mem::size_of::<ChangeFilterStruct>() as u32,
+                ext_status: 0,
+            };
+            let _ = ChangeWindowMessageFilterEx(
+                reply_hwnd,
+                WM_COPYDATA,
+                MSGFLT_ALLOW,
+                &mut filter,
+            );
+
+            let everything_hwnd = {
+                let c1 = wide(everything_ipc::EVERYTHING_IPC_WNDCLASS);
+                let h = FindWindowW(c1.as_ptr(), std::ptr::null());
+                if h != 0 {
+                    h
+                } else {
+                    let c2 = wide(everything_ipc::EVERYTHING_SEARCH_WNDCLASS);
+                    FindWindowW(c2.as_ptr(), std::ptr::null())
+                }
+            };
+            if everything_hwnd == 0 {
+                let _ = DestroyWindow(reply_hwnd);
+                return Err("未检测到正在运行的 Everything".to_string());
+            }
+
+            let payload = everything_ipc::build_query2_bytes(
+                reply_hwnd as u32,
+                query,
+                max_results,
+            );
+            let cds = CopyDataStruct {
+                dw_data: everything_ipc::IPC_COPYDATA_QUERY2W as usize,
+                cb_data: payload.len() as u32,
+                lp_data: payload.as_ptr(),
+            };
+            // Synchronous: Everything's WM_COPYDATA reply is dispatched
+            // to our window procedure while this call is in flight.
+            let _accepted = SendMessageW(
+                everything_hwnd,
+                WM_COPYDATA,
+                reply_hwnd as usize,
+                &cds as *const CopyDataStruct as isize,
+            );
+            // Pump for up to `timeout` in case the reply was posted
+            // asynchronously (normally it already arrived during the
+            // SendMessage call above).
+            let deadline = Instant::now() + timeout;
+            let mut msg = Msg {
+                hwnd: 0,
+                message: 0,
+                wparam: 0,
+                lparam: 0,
+                time: 0,
+                pt_x: 0,
+                pt_y: 0,
+                l_private: 0,
+            };
+            loop {
+                if let Some(m) = REPLY.get() {
+                    if m.lock().unwrap().is_some() {
+                        break;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                let has = PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE);
+                if has != 0 {
+                    if msg.message == 0x0012 {
+                        // WM_QUIT: stop pumping.
+                        break;
+                    }
+                    // Dispatch so our reply window procedure runs.
+                    DefWindowProcW(msg.hwnd, msg.message, msg.wparam, msg.lparam);
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            let _ = DestroyWindow(reply_hwnd);
+            match REPLY.get().and_then(|m| m.lock().unwrap().take()) {
+                Some(bytes) => Ok(bytes),
+                None => Err("Everything IPC 查询超时，未收到回复".to_string()),
+            }
+        }
+    }
+}
+
+impl SearchBackend for EverythingIpcBackend {
+    fn name(&self) -> &'static str {
+        "everything-ipc"
+    }
+
+    fn available(&self) -> bool {
+        EverythingIpcBackend::detect()
+    }
+
+    fn query(&self, query: &str, max: usize) -> Result<Vec<FileHit>, SearchError> {
+        if query.trim().is_empty() {
+            return Ok(vec![]);
+        }
+        #[cfg(windows)]
+        {
+            // Serialize IPC queries: there is a single reply window.
+            static IPC_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+                std::sync::OnceLock::new();
+            let _guard = IPC_LOCK
+                .get_or_init(|| std::sync::Mutex::new(()))
+                .lock()
+                .unwrap();
+            let q = query.to_string();
+            let timeout = self.timeout;
+            let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
+            std::thread::spawn(move || {
+                let res = win32_ipc::run_ipc_query(&q, max as u32, timeout);
+                let _ = tx.send(res);
+            });
+            match rx.recv_timeout(timeout + std::time::Duration::from_secs(2)) {
+                Ok(Ok(bytes)) => everything_ipc::parse_list2(&bytes)
+                    .map_err(|e| SearchError::QueryFailed(format!("解析 Everything 回复失败: {e}"))),
+                Ok(Err(e)) => {
+                    if e.contains("未检测到") {
+                        Err(SearchError::BackendUnavailable(e))
+                    } else {
+                        Err(SearchError::QueryFailed(e))
+                    }
+                }
+                Err(_) => Err(SearchError::QueryFailed(
+                    "Everything IPC 查询超时".to_string(),
+                )),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = max;
+            Err(SearchError::BackendUnavailable(
+                "Everything IPC 仅支持 Windows".to_string(),
+            ))
+        }
+    }
+}
+
+/// Everything via the user's own `es.exe` (Everything command-line tool).
+/// `es.exe -n <max> <query>` prints one path per line.
+#[derive(Debug, Clone)]
+pub struct EverythingCliBackend {
+    pub es_path: PathBuf,
+}
+
+impl EverythingCliBackend {
+    pub fn new(es_path: PathBuf) -> Self {
+        EverythingCliBackend { es_path }
+    }
+
+    /// Look for es.exe: explicit path, then PATH, then next to
+    /// Everything.exe in its default install dir (Windows only).
+    pub fn discover() -> Option<PathBuf> {
+        for cand in ["es.exe", "es"] {
+            if let Ok(paths) = std::env::var("PATH") {
+                for dir in std::env::split_paths(&paths) {
+                    let p = dir.join(cand);
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            for base in [
+                r"C:\Program Files\Everything\es.exe",
+                r"C:\Program Files (x86)\Everything\es.exe",
+            ] {
+                let p = PathBuf::from(base);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+}
+
+impl SearchBackend for EverythingCliBackend {
+    fn name(&self) -> &'static str {
+        "everything-cli"
+    }
+
+    fn available(&self) -> bool {
+        self.es_path.is_file()
+    }
+
+    fn query(&self, query: &str, max: usize) -> Result<Vec<FileHit>, SearchError> {
+        if query.trim().is_empty() {
+            return Ok(vec![]);
+        }
+        let out = Command::new(&self.es_path)
+            .arg("-n")
+            .arg(max.to_string())
+            .arg(query)
+            .output()
+            .map_err(|e| SearchError::QueryFailed(format!("failed to run es.exe: {e}")))?;
+        if !out.status.success() {
+            return Err(SearchError::QueryFailed(
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            ));
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let hits = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|line| {
+                let path = PathBuf::from(line);
+                FileHit {
+                    name: path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| line.to_string()),
+                    path: line.to_string(),
+                    size: 0,
+                    is_dir: path.is_dir(),
+                }
+            })
+            .collect();
+        Ok(hits)
+    }
+}
+
+/// Fallback: walk configured roots and match file names (substring,
+/// case-insensitive). Only used when the user explicitly enables it.
+/// Reads file *names* only, never file contents.
+#[derive(Debug, Clone)]
+pub struct WalkBackend {
+    pub roots: Vec<PathBuf>,
+}
+
+impl WalkBackend {
+    pub fn new(roots: Vec<PathBuf>) -> Self {
+        WalkBackend { roots }
+    }
+
+    fn walk(&self, dir: &PathBuf, needle: &str, max: usize, out: &mut Vec<FileHit>) {
+        if out.len() >= max {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if out.len() >= max {
+                return;
+            }
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.to_lowercase().contains(needle) {
+                out.push(FileHit {
+                    name: name.clone(),
+                    path: path.to_string_lossy().into_owned(),
+                    size: entry.metadata().map(|m| m.len()).unwrap_or(0),
+                    is_dir: path.is_dir(),
+                });
+            }
+            if path.is_dir() {
+                // Skip hidden/system noise to keep the walk fast.
+                if !name.starts_with('.') {
+                    self.walk(&path, needle, max, out);
+                }
+            }
+        }
+    }
+}
+
+impl SearchBackend for WalkBackend {
+    fn name(&self) -> &'static str {
+        "walk-fallback"
+    }
+
+    fn available(&self) -> bool {
+        !self.roots.is_empty() && self.roots.iter().any(|r| r.is_dir())
+    }
+
+    fn query(&self, query: &str, max: usize) -> Result<Vec<FileHit>, SearchError> {
+        if query.trim().is_empty() {
+            return Ok(vec![]);
+        }
+        let needle = query.trim().to_lowercase();
+        let mut out = vec![];
+        for root in &self.roots {
+            self.walk(root, &needle, max, &mut out);
+            if out.len() >= max {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Tries backends in order — IPC, then es.exe CLI, then walk fallback —
+/// and reports a degraded status with guidance when none is available
+/// (never an error popup).
+pub struct SearchService {
+    pub ipc: Option<EverythingIpcBackend>,
+    pub cli: Option<EverythingCliBackend>,
+    pub fallback: Option<WalkBackend>,
+}
+
+impl SearchService {
+    pub fn new(
+        ipc: Option<EverythingIpcBackend>,
+        cli: Option<EverythingCliBackend>,
+        fallback: Option<WalkBackend>,
+    ) -> Self {
+        SearchService { ipc, cli, fallback }
+    }
+
+    pub fn status(&self) -> BackendStatus {
+        if let Some(ipc) = &self.ipc {
+            if ipc.available() {
+                return BackendStatus::Ready {
+                    backend: "everything-ipc".to_string(),
+                };
+            }
+        }
+        if let Some(cli) = &self.cli {
+            if cli.available() {
+                return BackendStatus::Ready {
+                    backend: "everything-cli".to_string(),
+                };
+            }
+        }
+        if let Some(fb) = &self.fallback {
+            if fb.available() {
+                return BackendStatus::Ready {
+                    backend: "walk-fallback".to_string(),
+                };
+            }
+        }
+        BackendStatus::Degraded {
+            message: "未检测到正在运行的 Everything。请启动你自己的 \
+                Everything（IPC 或 es.exe），或在设置里启用自建索引兜底。"
+                .to_string(),
+        }
+    }
+
+    pub fn query(&self, query: &str, max: usize) -> Result<Vec<FileHit>, SearchError> {
+        if let Some(ipc) = &self.ipc {
+            if ipc.available() {
+                match ipc.query(query, max) {
+                    Ok(hits) => return Ok(hits),
+                    Err(SearchError::BackendUnavailable(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if let Some(cli) = &self.cli {
+            if cli.available() {
+                return cli.query(query, max);
+            }
+        }
+        if let Some(fb) = &self.fallback {
+            if fb.available() {
+                return fb.query(query, max);
+            }
+        }
+        Err(SearchError::BackendUnavailable(
+            "未检测到正在运行的 Everything。请启动你自己的 Everything，或在设置里启用自建索引兜底。"
+                .to_string(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn walk_backend_matches_by_name() {
+        let dir = std::env::temp_dir().join("local-launcher-walk-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("hello-report.txt"), b"x").unwrap();
+        std::fs::write(dir.join("other.log"), b"x").unwrap();
+        std::fs::write(dir.join("sub").join("hello-notes.md"), b"x").unwrap();
+        let b = WalkBackend::new(vec![dir.clone()]);
+        let hits = b.query("hello", 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn service_degraded_when_nothing_available() {
+        let svc = SearchService::new(None, None, None);
+        assert!(matches!(svc.status(), BackendStatus::Degraded { .. }));
+        assert!(svc.query("x", 10).is_err());
+    }
+
+    #[test]
+    fn service_falls_back_to_cli_when_ipc_unavailable() {
+        // On Linux the IPC backend is never available, so the CLI
+        // backend (fake es) must be used instead.
+        let dir = std::env::temp_dir().join("local-launcher-es-test2");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("es");
+        std::fs::write(&script, "#!/bin/sh\necho /tmp/a.txt\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755));
+        }
+        let svc = SearchService::new(
+            Some(EverythingIpcBackend::new()),
+            Some(EverythingCliBackend::new(script)),
+            None,
+        );
+        let hits = svc.query("a", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "a.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_backend_parses_fake_es() {
+        // A fake es.exe (shell script) proves the parsing logic without
+        // needing a real Everything install.
+        let dir = std::env::temp_dir().join("local-launcher-es-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("es");
+        std::fs::write(&script, "#!/bin/sh\necho /tmp/a.txt\necho /tmp/b.txt\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755));
+        }
+        let b = EverythingCliBackend::new(script);
+        assert!(b.available());
+        let hits = b.query("a", 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].name, "a.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

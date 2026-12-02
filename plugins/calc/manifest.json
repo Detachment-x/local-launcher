@@ -1,0 +1,1 @@
+{"author":"skeleton","description":"行内算式求值，纯本机，不联网","enabled":true,"entry":"calc.py","id":"calc","name":"计算器","network":false,"permissions":[],"runtime":"python","triggers":["calc"],"version":"1.0.0"}

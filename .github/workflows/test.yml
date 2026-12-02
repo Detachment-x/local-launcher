@@ -1,0 +1,50 @@
+# Local Launcher test flow (see TEST_CASES.md).
+#
+# Two jobs, no network calls of our own, no telemetry, no secrets:
+# - core-linux: the pure-Rust core library + the smoke example, on Linux.
+# - windows: the full workspace (core + Tauri shell) on real Windows,
+#   including the Windows-only tests (double-Ctrl state machine,
+#   hotkey parsing, registry/autostart no-op branches) plus a
+#   `cargo tauri build --no-bundle` that proves the app itself builds.
+#
+# What CI does NOT cover (see TEST_CASES.md §4):
+# - Everything is not installed on the runners, so the Everything IPC
+#   live path is not exercised here; the no-backend / degraded path is
+#   covered by unit tests, and the IPC live path still needs a real
+#   Windows desktop with Everything running.
+# - No GUI interaction: the Windows runner has no desktop to click.
+#   Double-Ctrl, tray, hide-on-blur and the search-box UI are manual
+#   black-box cases (B-UI / B-TRAY) for a real Windows desktop.
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  core-linux:
+    name: core tests (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Core unit tests
+        run: cargo test -p local-launcher-core
+      - name: Smoke example (real configs + plugins + direct calc)
+        run: cargo run -p local-launcher-core --example smoke
+
+  windows:
+    name: full tests + build (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Full workspace tests (core + Tauri shell)
+        run: cargo test --workspace
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2"
+      - name: Build the app (no installer bundle)
+        run: cargo tauri build --no-bundle

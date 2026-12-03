@@ -5,7 +5,8 @@
 # - windows: the full workspace (core + Tauri shell) on real Windows,
 #   including the Windows-only tests (double-Ctrl state machine,
 #   hotkey parsing, registry/autostart no-op branches) plus a
-#   `cargo tauri build --no-bundle` that proves the app itself builds.
+#   `cargo tauri build` that produces the installer bundle, uploaded
+#   as an artifact so it can be downloaded and installed directly.
 #
 # What CI does NOT cover (see TEST_CASES.md §4):
 # - Everything is not installed on the runners, so the Everything IPC
@@ -48,5 +49,13 @@ jobs:
         run: cargo test --workspace
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2"
-      - name: Build the app (no installer bundle)
-        run: cargo tauri build --no-bundle
+      - name: Build the app (installer bundle)
+        run: cargo tauri build
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-launcher-windows
+          path: |
+            target/release/bundle/
+            src-tauri/target/release/bundle/
+            target/release/local-launcher.exe

@@ -68,7 +68,7 @@ def main():
             "kind": "single",
             "action": {"type": "no_action"},
         }]
-        print(json.dumps(rows, ensure_ascii=False))
+        print(json.dumps(rows))
         return
     try:
         tree = ast.parse(expr, mode="eval")
@@ -87,7 +87,7 @@ def main():
             "kind": "single",
             "action": {"type": "no_action"},
         }]
-    print(json.dumps(rows, ensure_ascii=False))
+    print(json.dumps(rows))
 
 
 if __name__ == "__main__":

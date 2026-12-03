@@ -257,6 +257,13 @@ impl PluginManager {
             Some(interp) => {
                 let mut c = Command::new(interp);
                 c.arg(&entry_path);
+                // Python plugins print JSON rows on stdout; on Windows the
+                // console encoding is often cp1252 / GBK, which cannot
+                // encode Chinese output and crashes the plugin with
+                // UnicodeEncodeError. Force UTF-8 for the child.
+                if manifest.runtime == "python" {
+                    c.env("PYTHONIOENCODING", "utf-8");
+                }
                 c
             }
             None => Command::new(&entry_path),

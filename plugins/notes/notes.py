@@ -72,7 +72,7 @@ def main():
                      "kind": "single", "action": {"type": "no_action"}}]
         else:
             rows = [row(t, i) for i, t in enumerate(notes)]
-    print(json.dumps(rows, ensure_ascii=False))
+    print(json.dumps(rows))
 
 
 if __name__ == "__main__":

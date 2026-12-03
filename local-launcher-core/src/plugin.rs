@@ -371,7 +371,11 @@ mod tests {
             b"import sys, json\njson.load(sys.stdin)\nprint(json.dumps([{\"title\": \"hi\", \"subtitle\": \"x\", \"kind\": \"single\", \"action\": {\"type\": \"copy_text\", \"text\": \"hi\"}}]))\n",
         )
         .unwrap();
-        let mgr = PluginManager::new(dir.clone());
+        let mut mgr = PluginManager::new(dir.clone());
+        // Functional tests must not race the product's 3 s timeout:
+        // python startup on a loaded Windows CI runner can be slow.
+        // The 3 s timeout itself is pinned by plugin_timeout_kills_child.
+        mgr.timeout = Duration::from_secs(10);
         let m = manifest("p", "python", "p.py");
         match mgr.run(&m, "t", "arg", "t arg") {
             PluginOutcome::Rows(rows) => {
@@ -455,7 +459,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("p")).unwrap();
         std::fs::write(dir.join("p").join("p.py"), b"print('this is not json')\n").unwrap();
-        let mgr = PluginManager::new(dir.clone());
+        let mut mgr = PluginManager::new(dir.clone());
+        // See run_python_plugin_returns_rows: don't race the 3 s timeout.
+        mgr.timeout = Duration::from_secs(10);
         let m = manifest("p", "python", "p.py");
         match mgr.run(&m, "t", "", "t") {
             PluginOutcome::Failed(e) => assert!(e.contains("invalid JSON"), "error: {e}"),
@@ -505,7 +511,9 @@ mod tests {
             b"import sys, json\njson.load(sys.stdin)\nprint(json.dumps([{\"title\": \"ok\"}]))\n",
         )
         .unwrap();
-        let mgr = PluginManager::new(dir.clone());
+        let mut mgr = PluginManager::new(dir.clone());
+        // See run_python_plugin_returns_rows: don't race the 3 s timeout.
+        mgr.timeout = Duration::from_secs(10);
         let crash = manifest("crash", "python", "crash.py");
         match mgr.run(&crash, "t", "", "t") {
             PluginOutcome::Failed(e) => {
@@ -540,6 +548,8 @@ mod tests {
             std::fs::write(dest.join(f), content).unwrap();
         }
         let mut mgr = PluginManager::new(dir.clone());
+        // See run_python_plugin_returns_rows: don't race the 3 s timeout.
+        mgr.timeout = Duration::from_secs(10);
         assert!(mgr.scan().is_empty());
         let m = mgr.manifests.iter().find(|m| m.id == "notes").unwrap().clone();
         match mgr.run(&m, "note", "add hello-test", "note add hello-test") {

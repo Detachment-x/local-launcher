@@ -977,7 +977,13 @@ mod tests {
             let path = dir.join(format!("{stem}.bat"));
             let mut body = String::from("@echo off\r\n");
             for l in lines {
-                body.push_str(&format!("echo {l}\r\n"));
+                // NOTE: `echo` with an empty argument prints "ECHO is off."
+                // in cmd, not a blank line; `echo.` prints a truly blank line.
+                if l.is_empty() {
+                    body.push_str("echo.\r\n");
+                } else {
+                    body.push_str(&format!("echo {l}\r\n"));
+                }
             }
             std::fs::write(&path, body).unwrap();
             path

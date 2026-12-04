@@ -564,6 +564,26 @@ fn sort_hits(hits: &mut Vec<FileHit>) {
     });
 }
 
+/// True when the results already lead with an executable whose file
+/// stem (name without extension) exactly matches `query`
+/// (case-insensitive). Used to decide whether the "<query>.exe"
+/// boost query is needed.
+fn has_exact_exe_match(hits: &[FileHit], query: &str) -> bool {
+    let want = query.trim().to_lowercase();
+    hits.first().map_or(false, |h| {
+        if hit_tier(h) != 0 {
+            return false;
+        }
+        let stem = h
+            .name
+            .rsplit_once('.')
+            .map(|(s, _)| s)
+            .unwrap_or(&h.name)
+            .to_lowercase();
+        stem == want
+    })
+}
+
 /// Unified post-filter + sort + truncate, applied by
 /// `SearchService::query` to every backend's results.
 pub fn filter_sort_truncate(mut hits: Vec<FileHit>, max: usize) -> Vec<FileHit> {
@@ -1187,7 +1207,29 @@ impl SearchService {
         if let Some(ipc) = &self.ipc {
             if ipc.available() {
                 match ipc.query(query, fetch_max) {
-                    Ok(hits) => return Ok(filter_sort_truncate(hits, max)),
+                    Ok(hits) => {
+                        let mut merged = filter_sort_truncate(hits, max);
+                        // Executable boost: the primary query can be
+                        // swamped by folders sharing the app's name
+                        // (299 matches for "notepad"), so the real
+                        // executable may not be in the fetched set.
+                        // When the top hit is not an executable whose
+                        // stem exactly matches the query, run one
+                        // targeted query for "<query>.exe" and merge
+                        // those executables in front.
+                        if !has_exact_exe_match(&merged, query) {
+                            let exe_q = format!("{query}.exe");
+                            if let Ok(exe_hits) = ipc.query(&exe_q, 10) {
+                                let mut exe = filter_sort_truncate(exe_hits, max);
+                                exe.retain(|h| hit_tier(h) == 0);
+                                if !exe.is_empty() {
+                                    exe.append(&mut merged);
+                                    merged = filter_sort_truncate(exe, max);
+                                }
+                            }
+                        }
+                        return Ok(merged);
+                    }
                     Err(_) => {}
                 }
             }
@@ -1445,6 +1487,34 @@ mod tests {
         let names: Vec<_> = hits.iter().map(|h| h.name.as_str()).collect();
         assert_eq!(names, vec!["q.exe", "qq.txt", "qqqqq.txt", "qdir"], "hits: {names:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exact_exe_match_detection() {
+        let exe = FileHit {
+            name: "Notepad.exe".to_string(),
+            path: "C:\\Windows\\System32\\Notepad.exe".to_string(),
+            size: 0,
+            is_dir: false,
+        };
+        let dir = FileHit {
+            name: "Notepad".to_string(),
+            path: "A:\\demo\\Notepad".to_string(),
+            size: 0,
+            is_dir: true,
+        };
+        let other_exe = FileHit {
+            name: "notepad++.exe".to_string(),
+            path: "A:\\npp\\notepad++.exe".to_string(),
+            size: 0,
+            is_dir: false,
+        };
+        assert!(has_exact_exe_match(std::slice::from_ref(&exe), "notepad"));
+        assert!(has_exact_exe_match(std::slice::from_ref(&exe), "Notepad"));
+        assert!(!has_exact_exe_match(std::slice::from_ref(&dir), "notepad"));
+        assert!(!has_exact_exe_match(std::slice::from_ref(&other_exe), "notepad"));
+        assert!(!has_exact_exe_match(&[], "notepad"));
+        assert!(!has_exact_exe_match(&[dir, exe], "notepad"));
     }
 
     #[test]

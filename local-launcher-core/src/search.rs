@@ -59,6 +59,33 @@ pub enum BackendStatus {
 /// The Windows transport itself lives in `EverythingIpcBackend`.
 pub mod everything_ipc {
     use super::FileHit;
+    use std::sync::{Mutex, OnceLock};
+
+    /// Raw bytes of the most recent IPC reply (diagnostic only).
+    static LAST_REPLY: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
+
+    /// Stash the raw LIST2 reply bytes for diagnostics.
+    pub fn store_last_reply(bytes: &[u8]) {
+        let m = LAST_REPLY.get_or_init(|| Mutex::new(None));
+        *m.lock().unwrap() = Some(bytes.to_vec());
+    }
+
+    /// Hex of the first `max` bytes of the last raw reply ("" if none).
+    pub fn last_reply_hex(max: usize) -> String {
+        let Some(m) = LAST_REPLY.get() else {
+            return String::new();
+        };
+        let guard = m.lock().unwrap();
+        let Some(b) = guard.as_ref() else {
+            return String::new();
+        };
+        let n = b.len().min(max);
+        let mut s = String::with_capacity(n * 2);
+        for byte in &b[..n] {
+            s.push_str(&format!("{byte:02x}"));
+        }
+        s
+    }
 
     /// dwData for a QUERY2W (unicode) WM_COPYDATA message.
     pub const IPC_COPYDATA_QUERY2W: u32 = 18;
@@ -151,17 +178,24 @@ pub mod everything_ipc {
         if *cursor + 2 > data.len() {
             return Err("truncated IPC string".to_string());
         }
-        // Length-prefixed attempt.
+        // Length-prefixed attempt. Everything's length may or may not
+        // include the terminating NUL, and may count bytes or UTF-16
+        // units, so accept the span with or without a trailing NUL
+        // (strip it when present) instead of rejecting the whole read.
         if *cursor + 4 <= data.len() {
             let n = read_u32(data, *cursor)? as usize;
             if n >= 2 && n % 2 == 0 && n <= 32768 && *cursor + 4 + n <= data.len() {
                 let span = &data[*cursor + 4..*cursor + 4 + n];
-                let units: Vec<u16> = span
+                let mut units: Vec<u16> = span
                     .chunks_exact(2)
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect();
                 if units.last() == Some(&0) {
-                    let text = String::from_utf16_lossy(&units[..units.len() - 1]);
+                    units.pop();
+                }
+                // Only accept if the span looks like text (no interior NUL).
+                if !units.contains(&0) {
+                    let text = String::from_utf16_lossy(&units);
                     *cursor += 4 + n;
                     return Ok(text);
                 }
@@ -169,12 +203,15 @@ pub mod everything_ipc {
             // Length in characters (not bytes) variant.
             if n >= 1 && n <= 16384 && *cursor + 4 + n * 2 <= data.len() {
                 let span = &data[*cursor + 4..*cursor + 4 + n * 2];
-                let units: Vec<u16> = span
+                let mut units: Vec<u16> = span
                     .chunks_exact(2)
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect();
                 if units.last() == Some(&0) {
-                    let text = String::from_utf16_lossy(&units[..units.len() - 1]);
+                    units.pop();
+                }
+                if !units.contains(&0) {
+                    let text = String::from_utf16_lossy(&units);
                     *cursor += 4 + n * 2;
                     return Ok(text);
                 }
@@ -794,8 +831,11 @@ impl SearchBackend for EverythingIpcBackend {
                 let _ = tx.send(res);
             });
             match rx.recv_timeout(timeout + std::time::Duration::from_secs(2)) {
-                Ok(Ok(bytes)) => everything_ipc::parse_list2(&bytes)
-                    .map_err(|e| SearchError::QueryFailed(format!("解析 Everything 回复失败: {e}"))),
+                Ok(Ok(bytes)) => {
+                    everything_ipc::store_last_reply(&bytes);
+                    everything_ipc::parse_list2(&bytes)
+                        .map_err(|e| SearchError::QueryFailed(format!("解析 Everything 回复失败: {e}")))
+                }
                 Ok(Err(e)) => {
                     if e.contains("未检测到") {
                         Err(SearchError::BackendUnavailable(e))

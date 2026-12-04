@@ -253,22 +253,32 @@ fn debug_local_search(query: String, state: State<'_, CoreState>) -> Result<serd
         .as_ref()
         .map(|b| b.available())
         .unwrap_or(false);
-    match core.search.query(&query, 30) {
-        Ok(hits) => Ok(serde_json::json!({
+    let result = match core.search.query(&query, 30) {
+        Ok(hits) => serde_json::json!({
             "ipc_present": ipc_present,
             "cli_available": cli_available,
             "walk_available": walk_available,
             "hits": hits,
             "error": null,
-        })),
-        Err(e) => Ok(serde_json::json!({
+        }),
+        Err(e) => serde_json::json!({
             "ipc_present": ipc_present,
             "cli_available": cli_available,
             "walk_available": walk_available,
             "hits": [],
             "error": e.to_string(),
-        })),
+        }),
+    };
+    // Persist the raw IPC reply hex for offline analysis (captured
+    // during the query above).
+    let hex = local_launcher_core::search::everything_ipc::last_reply_hex(4096);
+    if !hex.is_empty() {
+        let _ = std::fs::write(core.data_dir.join("ipc_reply_hex.txt"), &hex);
     }
+    let mut result = result;
+    result["ipc_raw_hex"] =
+        serde_json::Value::String(local_launcher_core::search::everything_ipc::last_reply_hex(1200));
+    Ok(result)
 }
 
 /// Position the search bar: horizontally centered, upper area of the

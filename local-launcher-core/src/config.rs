@@ -63,7 +63,7 @@ fn default_true() -> bool {
     true
 }
 fn default_search_mode() -> String {
-    "local".to_string()
+    "web".to_string()
 }
 
 impl Default for Config {
@@ -253,7 +253,7 @@ mod tests {
         assert!(cfg.hide_on_blur);
         assert!(!cfg.autostart);
         assert!(!cfg.show_tray);
-        assert_eq!(cfg.default_search, "local");
+        assert_eq!(cfg.default_search, "web");
         assert!(!cfg.remember_last_query);
         assert!(cfg.everything_ipc);
         assert!(!cfg.walk_fallback_enabled);

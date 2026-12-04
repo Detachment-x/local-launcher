@@ -1,1 +1,98 @@
-[{"browser":null,"enabled":true,"name":"百度搜索","target":"https://www.baidu.com/s?wd=%s","trigger":"bd","type":"url"},{"browser":null,"enabled":true,"name":"淘宝搜索","target":"https://s.taobao.com/search?q=%s","trigger":"tb","type":"url"},{"browser":null,"enabled":true,"name":"微信搜索","target":"https://weixin.sogou.com/weixin?type=2&query=%s","trigger":"wx","type":"url"}]
+[
+  {
+    "trigger": "vq",
+    "name": "腾讯视频搜索",
+    "type": "url",
+    "target": "https://v.qq.com/x/search/?q=%s",
+    "browser": null,
+    "enabled": true
+  },
+  {
+    "trigger": "github",
+    "name": "GitHub搜索",
+    "type": "url",
+    "target": "https://github.com/search?utf8=✓&q=%s",
+    "browser": null,
+    "enabled": true
+  },
+  {
+    "trigger": "huaban",
+    "name": "花瓣搜索",
+    "type": "url",
+    "target": "http://huaban.com/search/?q=%s",
+    "browser": null,
+    "enabled": true
+  },
+  {
+    "trigger": "bili",
+    "name": "Bilibili搜索",
+    "type": "url",
+    "target": "https://search.bilibili.com/all?keyword=%s",
+    "browser": null,
+    "enabled": true
+  },
+  {
+    "trigger": "bai",
+    "name": "百度",
+    "type": "url",
+    "target": "https://www.baidu.com/s?wd=%s",
+    "browser": null,
+    "enabled": true
+  },
+  {
+    "trigger": "ban",
+    "name": "半岛小芯",
+    "type": "url",
+    "target": "https://www.semiee.com/search?searchModel=%s",
+    "browser": null,
+    "enabled": true
+  },
+  {
+    "trigger": "lc",
+    "name": "立创商城",
+    "type": "url",
+    "target": "https://so.szlcsc.com/global.html?k=%s",
+    "browser": null,
+    "enabled": true
+  },
+  {
+    "trigger": "ggxs",
+    "name": "谷歌学术",
+    "type": "url",
+    "target": "https://scholar.google.com/scholar?hl=enas_sdt=0%2C5&q=%s",
+    "browser": null,
+    "enabled": true
+  },
+  {
+    "trigger": "zw",
+    "name": "知网搜索",
+    "type": "url",
+    "target": "https://kns.cnki.net/kns8/DefaultResult/Index?dbcode=SCDB&crossDbcodes=SU&kw=%s",
+    "browser": null,
+    "enabled": true
+  },
+  {
+    "trigger": "doi",
+    "name": "doi",
+    "type": "url",
+    "target": "https://doi.org/%s",
+    "browser": null,
+    "enabled": true
+  },
+  {
+    "trigger": "tb",
+    "name": "淘宝搜索",
+    "type": "url",
+    "target": "http://s.taobao.com/search?q=%s",
+    "browser": null,
+    "enabled": true
+  },
+  {
+    "trigger": "wx",
+    "name": "微信搜索",
+    "type": "url",
+    "target": "http://weixin.sogou.com/weixin?type=2&query=%s",
+    "browser": null,
+    "enabled": true
+  }
+]

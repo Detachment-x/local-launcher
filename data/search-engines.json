@@ -1,1 +1,44 @@
-[{"enabled":true,"name":"百度搜索","trigger":"bd","url_template":"https://www.baidu.com/s?wd=%s"},{"enabled":true,"name":"淘宝搜索","trigger":"tb","url_template":"https://s.taobao.com/search?q=%s"},{"enabled":true,"name":"微信搜索","trigger":"wx","url_template":"https://weixin.sogou.com/weixin?type=2&query=%s"}]
+[
+  {
+    "trigger": "google",
+    "name": "谷歌搜索",
+    "url_template": "https://www.google.com/search?q=%s",
+    "enabled": true
+  },
+  {
+    "trigger": "bai",
+    "name": "百度搜索",
+    "url_template": "https://www.baidu.com/s?wd=%s",
+    "enabled": true
+  },
+  {
+    "trigger": "ban",
+    "name": "半岛小芯",
+    "url_template": "https://www.semiee.com/search?searchModel=%s",
+    "enabled": true
+  },
+  {
+    "trigger": "lc",
+    "name": "立创商城",
+    "url_template": "https://so.szlcsc.com/global.html?k=%s",
+    "enabled": true
+  },
+  {
+    "trigger": "ggxs",
+    "name": "谷歌学术",
+    "url_template": "https://scholar.google.com/scholar?hl=enas_sdt=0%2C5&q=%s",
+    "enabled": true
+  },
+  {
+    "trigger": "zw",
+    "name": "知网搜索",
+    "url_template": "https://kns.cnki.net/kns8/DefaultResult/Index?dbcode=SCDB&crossDbcodes=SU&kw=%s",
+    "enabled": true
+  },
+  {
+    "trigger": "doi",
+    "name": "doi",
+    "url_template": "https://doi.org/%s",
+    "enabled": true
+  }
+]

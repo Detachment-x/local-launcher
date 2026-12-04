@@ -17,6 +17,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 /// One local file/folder hit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -382,6 +383,88 @@ pub trait SearchBackend: Send + Sync {
     /// Cheap availability check (does not run a query).
     fn available(&self) -> bool;
     fn query(&self, query: &str, max: usize) -> Result<Vec<FileHit>, SearchError>;
+}
+
+/// Excluded directory prefixes (spec §2.4), case-insensitive.
+/// The fourth entry is the current user's %APPDATA%, read at runtime.
+pub fn excluded_dir_prefixes() -> Vec<String> {
+    let mut v = vec![
+        "c:\\windows".to_string(),
+        "c:\\programdata".to_string(),
+        "c:\\$recycle.bin".to_string(),
+    ];
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let a = appdata.trim().to_lowercase();
+        if !a.is_empty() {
+            v.push(a);
+        }
+    }
+    v
+}
+
+fn normalize_path_for_prefix(path: &str) -> String {
+    path.to_lowercase().replace('/', "\\")
+}
+
+/// True if `path` is inside (or is) one of the excluded directories.
+pub fn is_excluded_path(path: &str) -> bool {
+    let lower = normalize_path_for_prefix(path);
+    excluded_dir_prefixes().iter().any(|prefix| {
+        let p = prefix.trim_end_matches('\\').to_lowercase();
+        lower == p || lower.starts_with(&format!("{p}\\"))
+    })
+}
+
+/// True if the file name has an excluded suffix (spec §2.4, case-insensitive):
+/// .lnk / .sdf / .tlg / .tlg.1 / .tlg.2 / .tlg.3 / .dll, or any
+/// extension starting with .tlg (e.g. .tlg.1, .tlg.bak).
+pub fn is_excluded_suffix(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    for suf in [".lnk", ".sdf", ".tlg", ".tlg.1", ".tlg.2", ".tlg.3", ".dll"] {
+        if lower.ends_with(suf) {
+            return true;
+        }
+    }
+    // Any extension starting with `.tlg`: a '.' followed by "tlg".
+    lower
+        .char_indices()
+        .any(|(i, c)| c == '.' && lower[i + 1..].starts_with("tlg"))
+}
+
+/// Sort tier: 0 = executable, 1 = directory, 2 = other file.
+fn hit_tier(h: &FileHit) -> u8 {
+    if !h.is_dir {
+        let lower = h.name.to_lowercase();
+        if let Some(ext) = lower.rsplit_once('.').map(|(_, e)| e) {
+            if matches!(ext, "exe" | "msi" | "bat" | "cmd" | "com") {
+                return 0;
+            }
+        }
+        // Also accept a trailing extension on the full path.
+        let _ = lower;
+        return 2;
+    }
+    1
+}
+
+fn sort_hits(hits: &mut Vec<FileHit>) {
+    hits.sort_by(|a, b| {
+        hit_tier(a)
+            .cmp(&hit_tier(b))
+            .then_with(|| a.name.len().cmp(&b.name.len()))
+            .then_with(|| a.path.len().cmp(&b.path.len()))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.path.to_lowercase().cmp(&b.path.to_lowercase()))
+    });
+}
+
+/// Unified post-filter + sort + truncate, applied by
+/// `SearchService::query` to every backend's results.
+pub fn filter_sort_truncate(mut hits: Vec<FileHit>, max: usize) -> Vec<FileHit> {
+    hits.retain(|h| !is_excluded_suffix(&h.name) && !is_excluded_path(&h.path));
+    sort_hits(&mut hits);
+    hits.truncate(max);
+    hits
 }
 
 /// Everything via local IPC (window messages) to the user's own
@@ -824,53 +907,78 @@ impl SearchBackend for EverythingCliBackend {
 /// Fallback: walk configured roots and match file names (substring,
 /// case-insensitive). Only used when the user explicitly enables it.
 /// Reads file *names* only, never file contents.
+///
+/// Indexed: the first query builds an in-memory index of the walk
+/// roots once (name, full path, is_dir) and caches it; later queries
+/// only substring-match against the index.
 #[derive(Debug, Clone)]
 pub struct WalkBackend {
     pub roots: Vec<PathBuf>,
+    index: Arc<Mutex<Option<Vec<FileHit>>>>,
 }
 
 impl WalkBackend {
     pub fn new(roots: Vec<PathBuf>) -> Self {
-        WalkBackend { roots }
+        WalkBackend {
+            roots,
+            index: Arc::new(Mutex::new(None)),
+        }
     }
 
-    fn walk(&self, dir: &PathBuf, needle: &str, max: usize, out: &mut Vec<FileHit>) {
-        if out.len() >= max {
+    fn walk_index(dir: &PathBuf, out: &mut Vec<FileHit>) {
+        if out.len() >= 200_000 {
             return;
         }
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
-            if out.len() >= max {
+            if out.len() >= 200_000 {
                 return;
             }
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.to_lowercase().contains(needle) {
-                out.push(FileHit {
-                    name: name.clone(),
-                    path: path.to_string_lossy().into_owned(),
-                    size: entry.metadata().map(|m| m.len()).unwrap_or(0),
-                    is_dir: path.is_dir(),
-                });
-            }
-            if path.is_dir() {
+            let is_dir = path.is_dir();
+            let path_str = path.to_string_lossy().into_owned();
+            if is_dir {
                 // Skip hidden/system noise to keep the walk fast. The
                 // fallback walks the whole user profile when Everything
                 // is absent, so also skip the heaviest well-known
                 // trees (AppData alone can hold hundreds of thousands
                 // of files and would stall every keystroke).
                 let lower = name.to_lowercase();
-                if !name.starts_with('.')
-                    && lower != "appdata"
-                    && lower != "node_modules"
-                    && lower != ".git"
+                if name.starts_with('.')
+                    || lower == "appdata"
+                    || lower == "node_modules"
+                    || lower == ".git"
+                    || is_excluded_path(&path_str)
                 {
-                    self.walk(&path, needle, max, out);
+                    continue;
                 }
+            } else if is_excluded_path(&path_str) {
+                continue;
+            }
+            out.push(FileHit {
+                name: name.clone(),
+                path: path_str,
+                size: entry.metadata().map(|m| m.len()).unwrap_or(0),
+                is_dir,
+            });
+            if is_dir {
+                Self::walk_index(&path, out);
             }
         }
+    }
+
+    fn build_index(roots: &[PathBuf]) -> Vec<FileHit> {
+        let mut out = vec![];
+        for root in roots {
+            Self::walk_index(root, &mut out);
+            if out.len() >= 200_000 {
+                break;
+            }
+        }
+        out
     }
 }
 
@@ -888,11 +996,19 @@ impl SearchBackend for WalkBackend {
             return Ok(vec![]);
         }
         let needle = query.trim().to_lowercase();
+        let mut guard = self.index.lock().unwrap();
+        if guard.is_none() {
+            let built = Self::build_index(&self.roots);
+            *guard = Some(built);
+        }
+        let idx = guard.as_ref().unwrap();
         let mut out = vec![];
-        for root in &self.roots {
-            self.walk(root, &needle, max, &mut out);
+        for hit in idx {
             if out.len() >= max {
                 break;
+            }
+            if hit.name.to_lowercase().contains(&needle) {
+                out.push(hit.clone());
             }
         }
         Ok(out)
@@ -947,23 +1063,39 @@ impl SearchService {
     }
 
     pub fn query(&self, query: &str, max: usize) -> Result<Vec<FileHit>, SearchError> {
+        if query.trim().is_empty() {
+            return Ok(vec![]);
+        }
+        // Ask each backend for up to max*2 (capped at 100) so the
+        // post-filter + sort still has enough candidates to fill `max`.
+        let fetch_max = (max.saturating_mul(2)).min(100);
+        // 1. IPC: a QueryFailed (timeout / parse failure) falls through
+        // to the next backend instead of returning the error; a
+        // BackendUnavailable (Everything not detected) is skipped too.
         if let Some(ipc) = &self.ipc {
             if ipc.available() {
-                match ipc.query(query, max) {
-                    Ok(hits) => return Ok(hits),
-                    Err(SearchError::BackendUnavailable(_)) => {}
-                    Err(e) => return Err(e),
+                match ipc.query(query, fetch_max) {
+                    Ok(hits) => return Ok(filter_sort_truncate(hits, max)),
+                    Err(_) => {}
                 }
             }
         }
+        // 2. CLI: any failure falls through to the walk fallback.
         if let Some(cli) = &self.cli {
             if cli.available() {
-                return cli.query(query, max);
+                match cli.query(query, fetch_max) {
+                    Ok(hits) => return Ok(filter_sort_truncate(hits, max)),
+                    Err(_) => {}
+                }
             }
         }
+        // 3. Walk fallback.
         if let Some(fb) = &self.fallback {
             if fb.available() {
-                return fb.query(query, max);
+                match fb.query(query, fetch_max) {
+                    Ok(hits) => return Ok(filter_sort_truncate(hits, max)),
+                    Err(_) => {}
+                }
             }
         }
         Err(SearchError::BackendUnavailable(
@@ -1142,6 +1274,93 @@ mod tests {
         assert_eq!(hits.len(), 5);
         let hits = svc.query("hit", 30).unwrap();
         assert_eq!(hits.len(), 10);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn excluded_suffix_and_dir_rules() {
+        // Spec §2.4: excluded suffixes (case-insensitive) and the
+        // .tlg* extension family; excluded directory prefixes.
+        for name in ["a.lnk", "a.LNK", "a.sdf", "a.tlg", "a.tlg.1", "a.tlg.2", "a.tlg.3", "a.dll", "a.DLL", "a.tlg.bak", "a.tlg9"] {
+            assert!(is_excluded_suffix(name), "{name} should be excluded");
+        }
+        for name in ["a.txt", "a.exe", "a.tl", "notepad.exe"] {
+            assert!(!is_excluded_suffix(name), "{name} should be kept");
+        }
+        assert!(is_excluded_path("C:\\WINDOWS\\System32\\notepad.exe"));
+        assert!(is_excluded_path("c:\\windows\\System32\\x.dll"));
+        assert!(is_excluded_path("C:\\ProgramData\\x.txt"));
+        assert!(is_excluded_path("C:\\$Recycle.Bin\\x.txt"));
+        assert!(!is_excluded_path("C:\\Users\\xu\\notes.txt"));
+        assert!(!is_excluded_path("D:\\work\\a.txt"));
+    }
+
+    #[test]
+    fn service_filters_excluded_suffixes() {
+        // Post-filter applies to every backend's results (here: walk).
+        let dir = unique_test_dir("filter-suffix");
+        for f in ["keepq.txt", "badq.dll", "badq.lnk", "badq.tlg", "badq.tlg.1", "badq.sdf", "keepq.exe"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let svc = SearchService::new(None, None, Some(WalkBackend::new(vec![dir.clone()])));
+        let hits = svc.query("q", 30).unwrap();
+        let names: Vec<_> = hits.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, vec!["keepq.exe", "keepq.txt"], "hits: {names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn service_sorts_exe_then_dir_then_file() {
+        // Tier 0 executable, tier 1 directory, tier 2 other file;
+        // within a tier, shorter name first.
+        let dir = unique_test_dir("sort-tiers");
+        std::fs::write(dir.join("qqqqq.txt"), b"x").unwrap();
+        std::fs::write(dir.join("qq.txt"), b"x").unwrap();
+        std::fs::write(dir.join("q.exe"), b"x").unwrap();
+        std::fs::create_dir_all(dir.join("qdir")).unwrap();
+        let svc = SearchService::new(None, None, Some(WalkBackend::new(vec![dir.clone()])));
+        let hits = svc.query("q", 30).unwrap();
+        let names: Vec<_> = hits.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, vec!["q.exe", "qdir", "qq.txt", "qqqqq.txt"], "hits: {names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_failure_falls_back_to_walk() {
+        // IPC QueryFailed / CLI failure must not return an error:
+        // the chain continues to the walk fallback.
+        let dir = unique_test_dir("cli-fail-walk");
+        let script = write_fake_es(&dir, "es-fail", &[]);
+        #[cfg(windows)]
+        std::fs::write(&script, "@echo off\r\nexit /b 1\r\n").unwrap();
+        #[cfg(not(windows))]
+        std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::write(dir.join("walkhit.txt"), b"x").unwrap();
+        let svc = SearchService::new(
+            None,
+            Some(EverythingCliBackend::new(script)),
+            Some(WalkBackend::new(vec![dir.clone()])),
+        );
+        let hits = svc.query("walkhit", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "walkhit.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn walk_index_is_reused_across_queries() {
+        // The walk index is built once: files created (or deleted)
+        // after the first query are invisible to later queries.
+        let dir = unique_test_dir("walk-index-reuse");
+        std::fs::write(dir.join("first-hit.txt"), b"x").unwrap();
+        let b = WalkBackend::new(vec![dir.clone()]);
+        let hits = b.query("hit", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        std::fs::write(dir.join("second-hit.txt"), b"x").unwrap();
+        let _ = std::fs::remove_file(dir.join("first-hit.txt"));
+        let hits2 = b.query("hit", 10).unwrap();
+        assert_eq!(hits2.len(), 1, "index must be reused, hits: {hits2:?}");
+        assert_eq!(hits2[0].name, "first-hit.txt");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

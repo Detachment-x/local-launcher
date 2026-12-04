@@ -50,6 +50,7 @@ pub enum RowAction {
     OpenContainingFolder { path: String },
     RunCommand { command: String },
     CopyText { text: String },
+    OpenSettings,
     NoAction,
 }
 

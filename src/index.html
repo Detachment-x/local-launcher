@@ -9,17 +9,19 @@
 <body>
   <main id="search-view">
     <div class="input-row">
-      <input id="query" type="text" placeholder="输入关键词、触发词或算式…" autocomplete="off" spellcheck="false" />
-      <span id="mode" title="当前默认搜索">本地</span>
-      <button id="settings-btn" title="设置">设置</button>
+      <span id="mode-mark" title="网络模式" hidden>e</span>
+      <input id="query" type="text" autocomplete="off" spellcheck="false" />
     </div>
-    <div id="status" class="status"></div>
     <ul id="results"></ul>
-    <div class="hint">↑↓ 选择 · 回车执行 · Esc 隐藏 · Tab 切换本地/网络</div>
+    <div id="calc" hidden>
+      <div id="calc-display">0</div>
+      <div id="calc-keys"></div>
+    </div>
   </main>
 
   <main id="settings-view" hidden>
     <h1>设置</h1>
+    <p id="status" class="status"></p>
     <section>
       <h2>唤出与搜索</h2>
       <label>唤出快捷键 <input id="cfg-hotkey" type="text" /></label>
@@ -56,7 +58,7 @@
       <h2>配置</h2>
       <button id="export-btn">导出配置</button>
       <label class="file-label">导入配置 <input id="import-file" type="file" accept=".json" /></label>
-      <p class="note">配置只保存在程序目录的 data/ 里，不上传、不云同步。</p>
+      <p class="note">配置只保存在本机用户目录，不上传、不云同步。</p>
     </section>
     <button id="back-btn">返回搜索</button>
   </main>

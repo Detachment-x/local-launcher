@@ -18,6 +18,7 @@ use local_launcher_core::search::{EverythingCliBackend, WalkBackend};
 #[cfg(windows)]
 mod double_ctrl;
 mod autostart;
+mod file_icon;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -135,13 +136,6 @@ impl AppCore {
         }
         self.registry = registry;
     }
-
-    fn default_web_search(&self) -> Option<String> {
-        self.engines
-            .iter()
-            .find(|e| e.enabled)
-            .map(|e| e.url_template.clone())
-    }
 }
 
 struct CoreState(Mutex<AppCore>);
@@ -160,16 +154,93 @@ fn query(input: String, mode: String, state: State<'_, CoreState>) -> QueryRespo
     if mode == "web" || mode == "local" {
         config.default_search = mode;
     }
+    let engines: Vec<SearchEngine> = core
+        .engines
+        .iter()
+        .filter(|e| e.enabled)
+        .cloned()
+        .collect();
     let ctx = DispatchContext {
         config: &config,
         registry: &core.registry,
         plugins: &core.plugins,
         search: &core.search,
-        default_web_search: core.default_web_search(),
+        web_engines: &engines,
     };
-    match dispatch(&ctx, &input) {
+    let outcome = match dispatch(&ctx, &input) {
         local_launcher_core::DispatchOutcome::Rows(rows) => QueryResponse::Rows { rows },
         local_launcher_core::DispatchOutcome::Action(action) => QueryResponse::Action { action },
+    };
+    match outcome {
+        QueryResponse::Rows { mut rows } => {
+            fill_icons(&mut rows);
+            QueryResponse::Rows { rows }
+        }
+        other => other,
+    }
+}
+
+/// Attach system icons (data URLs) to local file/folder rows.
+fn fill_icons(rows: &mut [ResultRow]) {
+    #[cfg(windows)]
+    {
+        for row in rows.iter_mut() {
+            if row.icon.is_empty()
+                && (row.kind == "double" || row.kind == "single")
+                && row.subtitle.contains('\\')
+            {
+                if let Some(icon) = file_icon::extract(&row.subtitle) {
+                    row.icon = icon;
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = rows;
+    }
+}
+
+#[tauri::command]
+fn set_window_height(app: AppHandle, height: u32) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("main") {
+        let h = height.clamp(180, 900);
+        w.set_size(tauri::LogicalSize::new(900, h))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_default_search(mode: String, state: State<'_, CoreState>) -> Result<(), String> {
+    if mode != "web" && mode != "local" {
+        return Err("unknown mode".to_string());
+    }
+    let mut core = state.0.lock().unwrap();
+    core.config.default_search = mode;
+    save_json(&core.data_dir.join("config.json"), &core.config)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn eval_calc(expr: String) -> Result<String, String> {
+    let value = local_launcher_core::eval_arithmetic(&expr)?;
+    Ok(local_launcher_core::format_arithmetic_result(value))
+}
+
+/// Position the search bar: horizontally centered, upper area of the
+/// primary monitor (matches the observed floating-bar placement).
+/// Call before every show so a resized window does not drift.
+pub(crate) fn place_search_bar(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        if let Ok(Some(monitor)) = w.primary_monitor() {
+            let scale = monitor.scale_factor();
+            let size = monitor.size();
+            let logical_w = size.width as f64 / scale;
+            let x = ((logical_w - 900.0) / 2.0).max(0.0);
+            let _ = w.set_position(tauri::LogicalPosition::new(x, 200.0));
+        }
     }
 }
 
@@ -207,6 +278,7 @@ fn perform_action(action: RowAction, app: AppHandle) -> Result<(), String> {
             r.map(|_| ()).map_err(|e| e.to_string())
         }
         RowAction::CopyText { .. } => Ok(()), // handled in the frontend via clipboard API
+        RowAction::OpenSettings => Ok(()), // handled in the frontend (opens settings view)
         RowAction::NoAction => Ok(()),
     }
 }
@@ -343,6 +415,7 @@ fn hide_window(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn show_window(app: AppHandle) -> Result<(), String> {
+    place_search_bar(&app);
     if let Some(w) = app.get_webview_window("main") {
         w.show().map_err(|e| e.to_string())?;
         w.set_focus().map_err(|e| e.to_string())?;
@@ -559,7 +632,10 @@ pub fn run() {
             export_config,
             import_config,
             hide_window,
-            show_window
+            show_window,
+            set_window_height,
+            set_default_search,
+            eval_calc
         ])
         .setup(move |app| {
             // First run after install: show the window once, so the
@@ -569,6 +645,7 @@ pub fn run() {
             // (the only visible thing was the stray console window).
             if first_run {
                 if let Some(w) = app.get_webview_window("main") {
+                    place_search_bar(app);
                     let _ = w.show();
                     let _ = w.set_focus();
                 }
@@ -617,12 +694,14 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show" => {
+                        place_search_bar(app);
                         if let Some(w) = app.get_webview_window("main") {
                             let _ = w.show();
                             let _ = w.set_focus();
                         }
                     }
                     "settings" => {
+                        place_search_bar(app);
                         if let Some(w) = app.get_webview_window("main") {
                             let _ = w.show();
                             let _ = w.set_focus();
@@ -640,6 +719,7 @@ pub fn run() {
                     } = event
                     {
                         let app = tray.app_handle();
+                        place_search_bar(&app);
                         if let Some(w) = app.get_webview_window("main") {
                             let _ = w.show();
                             let _ = w.set_focus();

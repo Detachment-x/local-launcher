@@ -114,6 +114,7 @@ fn toggle_window(app: &AppHandle) {
         if w.is_visible().unwrap_or(false) {
             let _ = w.hide();
         } else {
+            super::place_search_bar(app);
             let _ = w.show();
             let _ = w.set_focus();
         }

@@ -1,9 +1,9 @@
 //! Safe arithmetic evaluation for direct input like `6+6=`.
 //!
 //! No `eval()`, no external crates: a small recursive-descent parser
-//! over f64. Supports + - * / % ^ (power), parentheses, unary minus,
-//! and the same function/constant set as the calc plugin
-//! (sqrt/sin/cos/tan/log/abs/round, pi/e).
+//! over f64. Supports + - * / % ^ (power), postfix ! (factorial),
+//! parentheses, unary minus, and the same function/constant set as the
+//! calc plugin (sqrt/sin/cos/tan/log/ln/log10/abs/round, pi/e).
 //! Only used for direct input that ends with `=` (spec §3.3); a bare
 //! `6+6` (no `=`) is deliberately NOT treated as arithmetic, so it can
 //! still match a local file search.
@@ -54,6 +54,20 @@ pub fn format_result(v: f64) -> String {
 struct Parser {
     chars: Vec<char>,
     pos: usize,
+}
+
+/// Factorial: only non-negative integers up to 170 (171! overflows f64).
+fn factorial(v: f64) -> Result<f64, String> {
+    if v < 0.0 || v.fract() != 0.0 || v > 170.0 {
+        return Err("factorial needs a non-negative integer <= 170".to_string());
+    }
+    let mut acc = 1.0;
+    let mut n = v as u64;
+    while n > 1 {
+        acc *= n as f64;
+        n -= 1;
+    }
+    Ok(acc)
 }
 
 impl Parser {
@@ -116,14 +130,22 @@ impl Parser {
     }
 
     fn parse_factor(&mut self) -> Result<f64, String> {
-        let base = self.parse_unary()?;
-        self.skip_ws();
-        if self.peek() == Some('^') {
-            self.pos += 1;
-            let exp = self.parse_factor()?;
-            return Ok(base.powf(exp));
+        let mut base = self.parse_unary()?;
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some('!') => {
+                    self.pos += 1;
+                    base = factorial(base)?;
+                }
+                Some('^') => {
+                    self.pos += 1;
+                    let exp = self.parse_factor()?;
+                    base = base.powf(exp);
+                }
+                _ => return Ok(base),
+            }
         }
-        Ok(base)
     }
 
     fn parse_unary(&mut self) -> Result<f64, String> {
@@ -157,14 +179,16 @@ impl Parser {
             Some(c) if c.is_ascii_digit() || c == '.' => self.parse_number(),
             Some(c) if c.is_ascii_alphabetic() => {
                 let start = self.pos;
-                while self.pos < self.chars.len() && self.chars[self.pos].is_ascii_alphabetic() {
+                // Function/constant names are letters, except log10.
+                while self.pos < self.chars.len() && self.chars[self.pos].is_ascii_alphanumeric() {
                     self.pos += 1;
                 }
                 let name: String = self.chars[start..self.pos].iter().collect();
                 match name.as_str() {
                     "pi" => Ok(std::f64::consts::PI),
                     "e" => Ok(std::f64::consts::E),
-                    "sqrt" | "sin" | "cos" | "tan" | "log" | "abs" | "round" => {
+                    "sqrt" | "sin" | "cos" | "tan" | "log" | "ln" | "log10" | "abs"
+                    | "round" => {
                         self.skip_ws();
                         if self.peek() != Some('(') {
                             return Err(format!("expected '(' after {name}"));
@@ -187,11 +211,18 @@ impl Parser {
                             "sin" => Ok(arg.sin()),
                             "cos" => Ok(arg.cos()),
                             "tan" => Ok(arg.tan()),
-                            "log" => {
+                            "log" | "ln" => {
                                 if arg <= 0.0 {
                                     Err("log of non-positive number".to_string())
                                 } else {
                                     Ok(arg.ln())
+                                }
+                            }
+                            "log10" => {
+                                if arg <= 0.0 {
+                                    Err("log of non-positive number".to_string())
+                                } else {
+                                    Ok(arg.log10())
                                 }
                             }
                             "abs" => Ok(arg.abs()),
@@ -276,8 +307,17 @@ mod tests {
         assert_eq!(eval("cos(0)").unwrap(), 1.0);
         assert_eq!(eval("tan(0)").unwrap(), 0.0);
         assert_eq!(eval("log(1)").unwrap(), 0.0);
+        assert_eq!(eval("ln(1)").unwrap(), 0.0);
+        assert_eq!(eval("log10(100)").unwrap(), 2.0);
         assert_eq!(eval("abs(0-7)").unwrap(), 7.0);
         assert_eq!(eval("round(2.5)").unwrap(), 3.0);
+        // Factorial: postfix, binds tighter than power.
+        assert_eq!(eval("5!").unwrap(), 120.0);
+        assert_eq!(eval("0!").unwrap(), 1.0);
+        assert_eq!(eval("(2+3)!").unwrap(), 120.0);
+        assert_eq!(eval("2^3!").unwrap(), 64.0);
+        assert!(eval("(-1)!").is_err());
+        assert!(eval("2.5!").is_err());
         // W-CALC-06: pi and e.
         assert!((eval("pi").unwrap() - std::f64::consts::PI).abs() < 1e-12);
         assert!((eval("e").unwrap() - std::f64::consts::E).abs() < 1e-12);

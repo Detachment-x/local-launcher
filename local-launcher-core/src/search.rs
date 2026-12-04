@@ -494,8 +494,19 @@ fn normalize_path_for_prefix(path: &str) -> String {
 }
 
 /// True if `path` is inside (or is) one of the excluded directories.
+/// `C:\Windows\System32` and `C:\Windows\SysWOW64` are exempt: they
+/// hold the real system applications (notepad.exe, calc.exe, ...),
+/// while the junk the exclusion targets lives in WinSxS and the rest
+/// of `C:\Windows`.
 pub fn is_excluded_path(path: &str) -> bool {
     let lower = normalize_path_for_prefix(path);
+    if lower.starts_with("c:\\windows\\system32\\")
+        || lower.starts_with("c:\\windows\\syswow64\\")
+        || lower == "c:\\windows\\system32"
+        || lower == "c:\\windows\\syswow64"
+    {
+        return false;
+    }
     excluded_dir_prefixes().iter().any(|prefix| {
         let p = prefix.trim_end_matches('\\').to_lowercase();
         lower == p || lower.starts_with(&format!("{p}\\"))
@@ -1385,8 +1396,14 @@ mod tests {
         for name in ["a.txt", "a.exe", "a.tl", "notepad.exe"] {
             assert!(!is_excluded_suffix(name), "{name} should be kept");
         }
-        assert!(is_excluded_path("C:\\WINDOWS\\System32\\notepad.exe"));
-        assert!(is_excluded_path("c:\\windows\\System32\\x.dll"));
+        // System32 / SysWOW64 are exempt from the C:\Windows
+        // exclusion: they hold the real system applications, while
+        // the junk lives in WinSxS and the rest of C:\Windows.
+        // (A .dll there is still dropped, by suffix, not by path.)
+        assert!(!is_excluded_path("C:\\WINDOWS\\System32\\notepad.exe"));
+        assert!(!is_excluded_path("C:\\WINDOWS\\SysWOW64\\notepad.exe"));
+        assert!(!is_excluded_path("c:\\windows\\System32\\x.dll"));
+        assert!(is_excluded_path("C:\\WINDOWS\\WinSxS\\x.dll"));
         assert!(is_excluded_path("C:\\ProgramData\\x.txt"));
         assert!(is_excluded_path("C:\\$Recycle.Bin\\x.txt"));
         assert!(!is_excluded_path("C:\\Users\\xu\\notes.txt"));

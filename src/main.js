@@ -198,6 +198,29 @@ async function doQuery() {
     renderRows();
     return;
   }
+  // TEMPORARY diagnostic: "__dbg <q>" dumps raw local-search hits.
+  if (text.startsWith("__dbg ")) {
+    try {
+      const dbg = await invoke("debug_local_search", { query: text.slice(6) });
+      const header = `ipc=${dbg.ipc_present} cli=${dbg.cli_available} walk=${dbg.walk_available} err=${dbg.error || ""}`;
+      rows = [{ title: header, subtitle: "", icon: "", kind: "single", action: { type: "no_action" }, secondary_actions: [] }]
+        .concat((dbg.hits || []).map((h) => ({
+          title: h.name,
+          subtitle: h.path,
+          icon: "",
+          kind: h.is_dir ? "single" : "double",
+          action: { type: "no_action" },
+          secondary_actions: [],
+        })));
+      selected = 0;
+      renderRows();
+    } catch (e) {
+      rows = [{ title: "dbg error: " + e, subtitle: "", icon: "", kind: "single", action: { type: "no_action" }, secondary_actions: [] }];
+      selected = 0;
+      renderRows();
+    }
+    return;
+  }
   const res = await invoke("query", { input: text, mode: searchMode });
   if (res.kind === "rows") {
     rows = res.rows;

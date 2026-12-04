@@ -9,7 +9,7 @@
 
 use local_launcher_core::{
     dispatch, Config, EverythingIpcBackend, Keyword, PluginManager, Registry, ResultRow,
-    RowAction, SearchEngine, SearchService, BackendStatus,
+    RowAction, SearchBackend, SearchEngine, SearchService, BackendStatus,
 };
 use local_launcher_core::config::{load_json_or_default, save_json};
 use local_launcher_core::dispatcher::DispatchContext;
@@ -227,6 +227,48 @@ fn set_default_search(mode: String, state: State<'_, CoreState>) -> Result<(), S
 fn eval_calc(expr: String) -> Result<String, String> {
     let value = local_launcher_core::eval_arithmetic(&expr)?;
     Ok(local_launcher_core::format_arithmetic_result(value))
+}
+
+/// Debug helper (temporary): dump the raw local-search hits for a query
+/// plus which backends are present, so a real-machine probe can see
+/// exactly what the search service returns (name/path/is_dir per hit).
+#[tauri::command]
+fn debug_local_search(query: String, state: State<'_, CoreState>) -> Result<serde_json::Value, String> {
+    let core = state.0.lock().unwrap();
+    let ipc_present = core
+        .search
+        .ipc
+        .as_ref()
+        .map(|_| EverythingIpcBackend::detect())
+        .unwrap_or(false);
+    let cli_available = core
+        .search
+        .cli
+        .as_ref()
+        .map(|b| b.available())
+        .unwrap_or(false);
+    let walk_available = core
+        .search
+        .fallback
+        .as_ref()
+        .map(|b| b.available())
+        .unwrap_or(false);
+    match core.search.query(&query, 30) {
+        Ok(hits) => Ok(serde_json::json!({
+            "ipc_present": ipc_present,
+            "cli_available": cli_available,
+            "walk_available": walk_available,
+            "hits": hits,
+            "error": null,
+        })),
+        Err(e) => Ok(serde_json::json!({
+            "ipc_present": ipc_present,
+            "cli_available": cli_available,
+            "walk_available": walk_available,
+            "hits": [],
+            "error": e.to_string(),
+        })),
+    }
 }
 
 /// Position the search bar: horizontally centered, upper area of the
@@ -635,7 +677,8 @@ pub fn run() {
             show_window,
             set_window_height,
             set_default_search,
-            eval_calc
+            eval_calc,
+            debug_local_search
         ])
         .setup(move |app| {
             // First run after install: show the window once, so the

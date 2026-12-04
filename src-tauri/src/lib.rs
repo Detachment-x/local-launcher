@@ -645,7 +645,7 @@ pub fn run() {
             // (the only visible thing was the stray console window).
             if first_run {
                 if let Some(w) = app.get_webview_window("main") {
-                    place_search_bar(app);
+                    place_search_bar(app.handle());
                     let _ = w.show();
                     let _ = w.set_focus();
                 }

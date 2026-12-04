@@ -144,7 +144,12 @@ pub mod everything_ipc {
             0u32, // offset
             max_results,
             OUR_REQUEST_FLAGS,
-            0u32, // sort_type: Everything's default sort
+            // sort_type 1 = NAME_ASCENDING: files and folders with the
+            // same name sort adjacently, so an executable (Notepad.exe)
+            // is fetched alongside the folders that share its name
+            // instead of being buried behind every folder in the
+            // database's default (creation) order.
+            1u32,
         ] {
             buf.extend_from_slice(&v.to_le_bytes());
         }
@@ -1156,9 +1161,12 @@ impl SearchService {
         if query.trim().is_empty() {
             return Ok(vec![]);
         }
-        // Ask each backend for up to max*2 (capped at 100) so the
+        // Ask each backend for up to max*10 (capped at 100) so the
         // post-filter + sort still has enough candidates to fill `max`.
-        let fetch_max = (max.saturating_mul(2)).min(100);
+        // Everything can return hundreds of matches for a short query
+        // (e.g. 299 for "notepad", mostly WinSxS folders); fetching
+        // only max*2 would never reach the executable the user wants.
+        let fetch_max = (max.saturating_mul(10)).min(100);
         // 1. IPC: a QueryFailed (timeout / parse failure) falls through
         // to the next backend instead of returning the error; a
         // BackendUnavailable (Everything not detected) is skipped too.

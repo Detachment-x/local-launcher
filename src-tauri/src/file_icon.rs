@@ -2,8 +2,7 @@
 //!
 //! Uses `SHGetFileInfo` to get the system icon for a path, reads its
 //! pixels, composites over white (our UI is light), and returns a
-//! 24-bit BMP as a data URL. Chromium (WebView2) renders BMP data
-//! URLs, so no image crate is needed. Results are cached per path.
+//! PNG as a data URL. Results are cached per path.
 //! Non-Windows builds return None (no icon).
 
 #[cfg(windows)]
@@ -106,6 +105,68 @@ mod win {
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Minimal PNG encoder: 8-bit RGBA, filter 0, image data stored
+    /// in uncompressed deflate blocks inside a zlib stream. No
+    /// compression crate needed; the output is a standard PNG any
+    /// browser decodes.
+    fn encode_png(width: u32, height: u32, rgba_scanlines: &[u8]) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xffff_ffffu32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+                }
+            }
+            !crc
+        }
+        fn chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(data);
+            let mut crc_data = Vec::with_capacity(4 + data.len());
+            crc_data.extend_from_slice(tag);
+            crc_data.extend_from_slice(data);
+            out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit, RGBA, deflate, filter 0, no interlace
+        chunk(&mut out, b"IHDR", &ihdr);
+        // zlib stream: header 0x78 0x01, then uncompressed deflate
+        // blocks (max 65535 bytes each), then Adler-32.
+        let mut z = vec![0x78u8, 0x01];
+        // Adler-32 of the raw scanline bytes.
+        let (mut s1, mut s2): (u32, u32) = (1, 0);
+        for &b in rgba_scanlines {
+            s1 = (s1 + b as u32) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        let adler = (s2 << 16) | s1;
+        let mut rest = rgba_scanlines;
+        loop {
+            let take = rest.len().min(65535);
+            let last = take == rest.len();
+            // BFINAL in low bit, BTYPE 00 (uncompressed) in next bits.
+            z.push(if last { 1 } else { 0 });
+            let len = take as u16;
+            z.extend_from_slice(&len.to_le_bytes());
+            z.extend_from_slice(&(!len).to_le_bytes());
+            z.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if last {
+                break;
+            }
+        }
+        z.extend_from_slice(&adler.to_be_bytes());
+        chunk(&mut out, b"IDAT", &z);
+        chunk(&mut out, b"IEND", &[]);
+        out
     }
 
     const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -218,40 +279,30 @@ mod win {
                 if lines == 0 {
                     return None;
                 }
-                // Build a 24-bit BMP, compositing over white so
-                // transparency looks right on our light UI.
-                let row_bytes = ((w * 3 + 3) / 4 * 4) as usize;
-                let mut bmp = Vec::with_capacity(54 + row_bytes * h as usize);
-                let file_size = (54 + row_bytes * h as usize) as u32;
-                bmp.extend_from_slice(b"BM");
-                bmp.extend_from_slice(&file_size.to_le_bytes());
-                bmp.extend_from_slice(&[0, 0, 0, 0]);
-                bmp.extend_from_slice(&54u32.to_le_bytes());
-                bmp.extend_from_slice(&40u32.to_le_bytes());
-                bmp.extend_from_slice(&w.to_le_bytes());
-                bmp.extend_from_slice(&h.to_le_bytes());
-                bmp.extend_from_slice(&1u16.to_le_bytes());
-                bmp.extend_from_slice(&24u16.to_le_bytes());
-                bmp.extend_from_slice(&0u32.to_le_bytes());
-                bmp.extend_from_slice(&((row_bytes * h as usize) as u32).to_le_bytes());
-                bmp.extend_from_slice(&[0u8; 16]);
-                // BMP rows are bottom-up.
-                for y in (0..h).rev() {
+                // Build a PNG (RGBA, filter 0 per scanline) with the
+                // pixel data stored in uncompressed deflate blocks, so
+                // no compression crate is needed. PNG is used instead
+                // of BMP because WebView2 reliably decodes PNG data
+                // URLs; BMP data URLs rendered as broken images.
+                // Composite over white so transparency looks right on
+                // our light UI. `px` is top-down BGRA from GetDIBits.
+                let mut raw = Vec::with_capacity((h * (1 + w * 4)) as usize);
+                for y in 0..h {
+                    raw.push(0u8); // filter: none
                     for x in 0..w {
                         let i = ((y * w + x) * 4) as usize;
                         let b = px[i] as f32;
                         let g = px[i + 1] as f32;
                         let r = px[i + 2] as f32;
                         let a = px[i + 3] as f32 / 255.0;
-                        bmp.push((b * a + 255.0 * (1.0 - a)) as u8);
-                        bmp.push((g * a + 255.0 * (1.0 - a)) as u8);
-                        bmp.push((r * a + 255.0 * (1.0 - a)) as u8);
-                    }
-                    for _ in 0..(row_bytes - (w * 3) as usize) {
-                        bmp.push(0);
+                        raw.push((r * a + 255.0 * (1.0 - a)) as u8);
+                        raw.push((g * a + 255.0 * (1.0 - a)) as u8);
+                        raw.push((b * a + 255.0 * (1.0 - a)) as u8);
+                        raw.push(255u8);
                     }
                 }
-                Some(format!("data:image/bmp;base64,{}", base64(&bmp)))
+                let png = encode_png(w as u32, h as u32, &raw);
+                Some(format!("data:image/png;base64,{}", base64(&png)))
             })();
             let _ = DestroyIcon(hicon);
             result

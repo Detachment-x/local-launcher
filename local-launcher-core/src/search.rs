@@ -513,7 +513,12 @@ pub fn is_excluded_suffix(name: &str) -> bool {
         .any(|(i, c)| c == '.' && lower[i + 1..].starts_with("tlg"))
 }
 
-/// Sort tier: 0 = executable, 1 = directory, 2 = other file.
+/// Sort tier: 0 = executable, 1 = other file, 2 = directory.
+/// Files outrank directories: a launcher's job is to launch an
+/// application, and a folder that happens to share the app's name
+/// (e.g. a JDK demo folder called "Notepad") must not outrank the
+/// application file itself (e.g. the Store app's extensionless
+/// "Notepad" binary).
 fn hit_tier(h: &FileHit) -> u8 {
     if !h.is_dir {
         let lower = h.name.to_lowercase();
@@ -524,9 +529,9 @@ fn hit_tier(h: &FileHit) -> u8 {
         }
         // Also accept a trailing extension on the full path.
         let _ = lower;
-        return 2;
+        return 1;
     }
-    1
+    2
 }
 
 fn sort_hits(hits: &mut Vec<FileHit>) {
@@ -1395,9 +1400,11 @@ mod tests {
     }
 
     #[test]
-    fn service_sorts_exe_then_dir_then_file() {
-        // Tier 0 executable, tier 1 directory, tier 2 other file;
-        // within a tier, shorter name first.
+    fn service_sorts_exe_then_file_then_dir() {
+        // Tier 0 executable, tier 1 other file, tier 2 directory;
+        // within a tier, shorter name first. Files outrank
+        // directories so an application file is not buried under a
+        // folder that shares its name.
         let dir = unique_test_dir("sort-tiers");
         std::fs::write(dir.join("qqqqq.txt"), b"x").unwrap();
         std::fs::write(dir.join("qq.txt"), b"x").unwrap();
@@ -1406,7 +1413,7 @@ mod tests {
         let svc = SearchService::new(None, None, Some(WalkBackend::new(vec![dir.clone()])));
         let hits = svc.query("q", 30).unwrap();
         let names: Vec<_> = hits.iter().map(|h| h.name.as_str()).collect();
-        assert_eq!(names, vec!["q.exe", "qdir", "qq.txt", "qqqqq.txt"], "hits: {names:?}");
+        assert_eq!(names, vec!["q.exe", "qq.txt", "qqqqq.txt", "qdir"], "hits: {names:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

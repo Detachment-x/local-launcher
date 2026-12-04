@@ -856,8 +856,17 @@ impl WalkBackend {
                 });
             }
             if path.is_dir() {
-                // Skip hidden/system noise to keep the walk fast.
-                if !name.starts_with('.') {
+                // Skip hidden/system noise to keep the walk fast. The
+                // fallback walks the whole user profile when Everything
+                // is absent, so also skip the heaviest well-known
+                // trees (AppData alone can hold hundreds of thousands
+                // of files and would stall every keystroke).
+                let lower = name.to_lowercase();
+                if !name.starts_with('.')
+                    && lower != "appdata"
+                    && lower != "node_modules"
+                    && lower != ".git"
+                {
                     self.walk(&path, needle, max, out);
                 }
             }

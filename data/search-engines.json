@@ -1,1 +1,1 @@
-[{"enabled":true,"name":"网页搜索","trigger":"bd","url_template":"https://www.baidu.com/s?wd=%s"}]
+[{"enabled":true,"name":"百度搜索","trigger":"bd","url_template":"https://www.baidu.com/s?wd=%s"},{"enabled":true,"name":"淘宝搜索","trigger":"tb","url_template":"https://s.taobao.com/search?q=%s"},{"enabled":true,"name":"微信搜索","trigger":"wx","url_template":"https://weixin.sogou.com/weixin?type=2&query=%s"}]

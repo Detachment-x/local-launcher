@@ -419,6 +419,66 @@ fn parse_hotkey(s: &str) -> Option<Shortcut> {
     code.map(|c| Shortcut::new(Some(mods), c))
 }
 
+/// Writable per-user data root: %APPDATA%/local-launcher on Windows,
+/// ~/.local/share/local-launcher elsewhere. The installed app cannot
+/// write next to its own exe (Program Files), so first-run defaults
+/// and all user edits live here, not in the install directory.
+fn user_data_root() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return PathBuf::from(appdata).join("local-launcher");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("local-launcher");
+    }
+    PathBuf::from("local-launcher-data")
+}
+
+// First-run defaults, embedded in the binary. The installer bundle
+// ships only the exe, so the installed app cannot find data/ and
+// plugins/ next to it; it must create its own config, keywords and
+// shipped plugins on first run. v1.0.0 did not do this: an installed
+// app ran on code defaults only (just the `bd` trigger, no plugins,
+// walk fallback off) and silently failed to save any config.
+const EMBEDDED_FILES: &[(&str, &[u8])] = &[
+    ("data/config.json", include_bytes!("../../data/config.json")),
+    ("data/keywords.json", include_bytes!("../../data/keywords.json")),
+    ("data/search-engines.json", include_bytes!("../../data/search-engines.json")),
+    ("data/plugins.json", include_bytes!("../../data/plugins.json")),
+    ("plugins/calc/manifest.json", include_bytes!("../../plugins/calc/manifest.json")),
+    ("plugins/calc/calc.py", include_bytes!("../../plugins/calc/calc.py")),
+    ("plugins/notes/manifest.json", include_bytes!("../../plugins/notes/manifest.json")),
+    ("plugins/notes/notes.py", include_bytes!("../../plugins/notes/notes.py")),
+];
+
+/// Write embedded defaults for any missing file. Never overwrites
+/// existing files. Returns true if anything was created (first run).
+fn ensure_first_run(data_dir: &PathBuf, plugins_root: &PathBuf) -> bool {
+    let root = data_dir
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut created = false;
+    for (rel, bytes) in EMBEDDED_FILES {
+        let path = root.join(rel);
+        if path.is_file() {
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::write(&path, bytes).is_ok() {
+            created = true;
+        }
+    }
+    // Plugin working dirs.
+    let _ = std::fs::create_dir_all(plugins_root.join("calc").join("data"));
+    let _ = std::fs::create_dir_all(plugins_root.join("notes").join("data"));
+    created
+}
+
 /// Find the portable data dir: prefer a `data/config.json` next to the
 /// executable, then next to the current working directory (dev runs),
 /// then next to it one level up.
@@ -444,19 +504,20 @@ fn resolve_data_dir() -> (PathBuf, PathBuf) {
             return (c.clone(), plugins);
         }
     }
-    let fallback = candidates
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| PathBuf::from("data"));
-    let plugins = fallback
-        .parent()
-        .map(|p| p.join("plugins"))
-        .unwrap_or_else(|| PathBuf::from("plugins"));
-    (fallback, plugins)
+    // No portable data dir found (installed app): use the per-user
+    // data dir, which is writable. The old fallback returned
+    // exe_dir/data, which is read-only under Program Files, so the
+    // installed app could never save its config.
+    let root = user_data_root();
+    (root.join("data"), root.join("plugins"))
 }
 
 pub fn run() {
     let (data_dir, plugins_root) = resolve_data_dir();
+    // Populate first-run defaults (embedded config/keywords/plugins)
+    // before loading, so an installed app starts with the shipped
+    // triggers and plugins instead of bare code defaults.
+    let first_run = ensure_first_run(&data_dir, &plugins_root);
     let core = AppCore::load(data_dir, plugins_root);
     let hotkey_text = core.config.hotkey.clone();
 
@@ -500,7 +561,18 @@ pub fn run() {
             hide_window,
             show_window
         ])
-        .setup(|app| {
+        .setup(move |app| {
+            // First run after install: show the window once, so the
+            // user sees the app actually launched. Normally the window
+            // starts hidden and is summoned with double-Ctrl / tray,
+            // which on v1.0.0 looked like nothing had installed at all
+            // (the only visible thing was the stray console window).
+            if first_run {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
             // Double-Ctrl summon: if the configured hotkey is Ctrl+Ctrl,
             // the low-level hook (Windows) handles it; the global
             // shortcut plugin above is skipped for that value because

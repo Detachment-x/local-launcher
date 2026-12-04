@@ -1,1 +1,1 @@
-[{"browser":null,"enabled":true,"name":"网页搜索","target":"https://www.baidu.com/s?wd=%s","trigger":"bd","type":"url"}]
+[{"browser":null,"enabled":true,"name":"百度搜索","target":"https://www.baidu.com/s?wd=%s","trigger":"bd","type":"url"},{"browser":null,"enabled":true,"name":"淘宝搜索","target":"https://s.taobao.com/search?q=%s","trigger":"tb","type":"url"},{"browser":null,"enabled":true,"name":"微信搜索","target":"https://weixin.sogou.com/weixin?type=2&query=%s","trigger":"wx","type":"url"}]

@@ -169,50 +169,64 @@ pub mod everything_ipc {
     }
 
     /// Read one IPC string at `*cursor`, advancing past it.
-    /// Everything stores LIST2 strings length-prefixed (DWORD byte
-    /// length including the terminating NUL, then UTF-16 units); older
-    /// builds store plain NUL-terminated UTF-16. Both are accepted:
-    /// the length-prefixed form is tried first and validated, then the
-    /// NUL-terminated form.
+    /// Everything stores LIST2 strings length-prefixed; the length may
+    /// count UTF-16 units or bytes, and may or may not include the
+    /// terminating NUL (when excluded, the NUL follows as a separate
+    /// 2-byte terminator). Both are accepted: the character-count form
+    /// is tried first (this Everything build counts characters), then
+    /// the byte-count form, then plain NUL-terminated UTF-16. A form
+    /// is only accepted when the span holds no interior NUL, which
+    /// rejects a misread length.
     fn read_ipc_string(data: &[u8], cursor: &mut usize) -> Result<String, String> {
         if *cursor + 2 > data.len() {
             return Err("truncated IPC string".to_string());
         }
-        // Length-prefixed attempt. Everything's length may or may not
-        // include the terminating NUL, and may count bytes or UTF-16
-        // units, so accept the span with or without a trailing NUL
-        // (strip it when present) instead of rejecting the whole read.
+        // Helper: decode a span of UTF-16 units, stripping a trailing
+        // NUL when present, and report whether the NUL was included.
+        // Returns None when the span holds an interior NUL.
+        fn decode_span(span: &[u8]) -> Option<(String, bool)> {
+            let mut units: Vec<u16> = span
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let had_nul = units.last() == Some(&0);
+            if had_nul {
+                units.pop();
+            }
+            if units.contains(&0) {
+                return None;
+            }
+            Some((String::from_utf16_lossy(&units), had_nul))
+        }
         if *cursor + 4 <= data.len() {
             let n = read_u32(data, *cursor)? as usize;
-            if n >= 2 && n % 2 == 0 && n <= 32768 && *cursor + 4 + n <= data.len() {
-                let span = &data[*cursor + 4..*cursor + 4 + n];
-                let mut units: Vec<u16> = span
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                    .collect();
-                if units.last() == Some(&0) {
-                    units.pop();
-                }
-                // Only accept if the span looks like text (no interior NUL).
-                if !units.contains(&0) {
-                    let text = String::from_utf16_lossy(&units);
-                    *cursor += 4 + n;
+            // Character-count form first.
+            if n >= 1 && n <= 16384 && *cursor + 4 + n * 2 <= data.len() {
+                let span = &data[*cursor + 4..*cursor + 4 + n * 2];
+                if let Some((text, had_nul)) = decode_span(span) {
+                    *cursor += 4 + n * 2;
+                    if !had_nul
+                        && *cursor + 2 <= data.len()
+                        && data[*cursor] == 0
+                        && data[*cursor + 1] == 0
+                    {
+                        *cursor += 2;
+                    }
                     return Ok(text);
                 }
             }
-            // Length in characters (not bytes) variant.
-            if n >= 1 && n <= 16384 && *cursor + 4 + n * 2 <= data.len() {
-                let span = &data[*cursor + 4..*cursor + 4 + n * 2];
-                let mut units: Vec<u16> = span
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                    .collect();
-                if units.last() == Some(&0) {
-                    units.pop();
-                }
-                if !units.contains(&0) {
-                    let text = String::from_utf16_lossy(&units);
-                    *cursor += 4 + n * 2;
+            // Byte-count form.
+            if n >= 2 && n % 2 == 0 && n <= 32768 && *cursor + 4 + n <= data.len() {
+                let span = &data[*cursor + 4..*cursor + 4 + n];
+                if let Some((text, had_nul)) = decode_span(span) {
+                    *cursor += 4 + n;
+                    if !had_nul
+                        && *cursor + 2 <= data.len()
+                        && data[*cursor] == 0
+                        && data[*cursor + 1] == 0
+                    {
+                        *cursor += 2;
+                    }
                     return Ok(text);
                 }
             }
@@ -370,6 +384,37 @@ pub mod everything_ipc {
             assert_eq!(hits[0].name, "Docs");
             assert_eq!(hits[0].path, "C:\\Users\\xu\\Docs");
             assert!(hits[0].is_dir);
+        }
+
+        #[test]
+        fn parse_list2_char_count_length() {
+            // The Everything build on the user's machine stores LIST2
+            // strings as a DWORD CHARACTER count (excluding the NUL),
+            // then the UTF-16 units, then a separate 2-byte NUL
+            // terminator. A byte-count read of the same length would
+            // truncate the name and misalign every field after it.
+            let mut buf = Vec::new();
+            for v in [1u32, 1, 0, OUR_REQUEST_FLAGS, 1] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in [0u32, 28u32] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for s in ["notepad.exe", "C:\\Windows"] {
+                let units: Vec<u16> = s.encode_utf16().collect();
+                buf.extend_from_slice(&(units.len() as u32).to_le_bytes());
+                for u in units {
+                    buf.extend_from_slice(&u.to_le_bytes());
+                }
+                buf.extend_from_slice(&0u16.to_le_bytes());
+            }
+            buf.extend_from_slice(&0xffffffffffffffffu64.to_le_bytes());
+            let hits = parse_list2(&buf).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].name, "notepad.exe");
+            assert_eq!(hits[0].path, "C:\\Windows\\notepad.exe");
+            assert_eq!(hits[0].size, 0xffffffffffffffff);
+            assert!(!hits[0].is_dir);
         }
 
         #[test]

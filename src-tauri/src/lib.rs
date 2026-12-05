@@ -9,7 +9,7 @@
 
 use local_launcher_core::{
     dispatch, Config, EverythingIpcBackend, Keyword, PluginManager, Registry, ResultRow,
-    RowAction, SearchBackend, SearchEngine, SearchService, BackendStatus,
+    RowAction, SearchEngine, SearchService, BackendStatus,
 };
 use local_launcher_core::config::{load_json_or_default, save_json};
 use local_launcher_core::dispatcher::DispatchContext;
@@ -229,10 +229,6 @@ fn eval_calc(expr: String) -> Result<String, String> {
     Ok(local_launcher_core::format_arithmetic_result(value))
 }
 
-/// Debug helper (temporary): dump the raw local-search hits for a query
-/// plus which backends are present, so a real-machine probe can see
-/// exactly what the search service returns (name/path/is_dir per hit).
-#[tauri::command]
 /// Position the search bar: horizontally centered, upper area of the
 /// primary monitor (matches the observed floating-bar placement).
 /// Call before every show so a resized window does not drift.

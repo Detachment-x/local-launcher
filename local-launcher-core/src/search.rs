@@ -59,33 +59,6 @@ pub enum BackendStatus {
 /// The Windows transport itself lives in `EverythingIpcBackend`.
 pub mod everything_ipc {
     use super::FileHit;
-    use std::sync::{Mutex, OnceLock};
-
-    /// Raw bytes of the most recent IPC reply (diagnostic only).
-    static LAST_REPLY: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
-
-    /// Stash the raw LIST2 reply bytes for diagnostics.
-    pub fn store_last_reply(bytes: &[u8]) {
-        let m = LAST_REPLY.get_or_init(|| Mutex::new(None));
-        *m.lock().unwrap() = Some(bytes.to_vec());
-    }
-
-    /// Hex of the first `max` bytes of the last raw reply ("" if none).
-    pub fn last_reply_hex(max: usize) -> String {
-        let Some(m) = LAST_REPLY.get() else {
-            return String::new();
-        };
-        let guard = m.lock().unwrap();
-        let Some(b) = guard.as_ref() else {
-            return String::new();
-        };
-        let n = b.len().min(max);
-        let mut s = String::with_capacity(n * 2);
-        for byte in &b[..n] {
-            s.push_str(&format!("{byte:02x}"));
-        }
-        s
-    }
 
     /// dwData for a QUERY2W (unicode) WM_COPYDATA message.
     pub const IPC_COPYDATA_QUERY2W: u32 = 18;
@@ -921,7 +894,6 @@ impl SearchBackend for EverythingIpcBackend {
             });
             match rx.recv_timeout(timeout + std::time::Duration::from_secs(2)) {
                 Ok(Ok(bytes)) => {
-                    everything_ipc::store_last_reply(&bytes);
                     everything_ipc::parse_list2(&bytes)
                         .map_err(|e| SearchError::QueryFailed(format!("解析 Everything 回复失败: {e}")))
                 }

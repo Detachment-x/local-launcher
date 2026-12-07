@@ -8,6 +8,7 @@
 //! an explicit user action).
 
 use crate::config::{Config, KeywordKind, SearchEngine};
+use crate::pinned::PinnedItem;
 use crate::plugin::{PluginManager, PluginOutcome, ResultRow, RowAction};
 use crate::registry::{Registry, TriggerTarget};
 use crate::search::SearchService;
@@ -56,6 +57,8 @@ pub struct DispatchContext<'a> {
     /// Enabled web search engines, in display order (file order).
     /// Used for the default web suggestions; empty falls back to local.
     pub web_engines: &'a [SearchEngine],
+    /// Quick-launch pins shown by the `ff` grid (spec §5.2).
+    pub pinned: &'a [PinnedItem],
 }
 
 /// Default search as rows (shared by the plain default path and by
@@ -63,7 +66,7 @@ pub struct DispatchContext<'a> {
 /// Web mode: one row per enabled engine in `web_engines` order.
 /// Empty engine list (or local mode): local search rows.
 fn default_search_rows(ctx: &DispatchContext<'_>, raw: &str) -> Vec<ResultRow> {
-    if ctx.config.default_search == "web" {
+    if ctx.config.default_search == "web" && ctx.config.search_suggestions {
         let rows: Vec<ResultRow> = ctx
             .web_engines
             .iter()
@@ -121,6 +124,11 @@ fn default_search_rows(ctx: &DispatchContext<'_>, raw: &str) -> Vec<ResultRow> {
 pub fn dispatch(ctx: &DispatchContext<'_>, input: &str) -> DispatchOutcome {
     let parsed = parse_input(input);
     if parsed.raw.is_empty() {
+        // Quick launch switch on: an empty query shows the pinned grid
+        // (spec §5.2; the switch itself defaults off, spec §6.1).
+        if ctx.config.quick_launch_enabled {
+            return DispatchOutcome::Rows(ff_grid_rows(ctx));
+        }
         return DispatchOutcome::Rows(vec![]);
     }
     let raw_lower = parsed.raw.to_lowercase();
@@ -149,14 +157,7 @@ pub fn dispatch(ctx: &DispatchContext<'_>, input: &str) -> DispatchOutcome {
         return DispatchOutcome::Rows(rows);
     }
     if raw_lower == "ff" {
-        return DispatchOutcome::Rows(vec![ResultRow {
-            title: "快捷启动".to_string(),
-            subtitle: "未配置钉选项目".to_string(),
-            icon: String::new(),
-            kind: "single".to_string(),
-            action: RowAction::NoAction,
-            secondary_actions: vec![],
-        }]);
+        return DispatchOutcome::Rows(ff_grid_rows(ctx));
     }
 
     // (b) Keyword / plugin trigger. Keywords only fire in web mode;
@@ -211,6 +212,85 @@ pub fn dispatch(ctx: &DispatchContext<'_>, input: &str) -> DispatchOutcome {
         }
     }
 
+
+/// The `ff` quick-launch grid rows (spec §5.2): one row per pin plus
+/// the trailing "添加" tile. The frontend renders these as a grid;
+/// the bottom hint line (close switch + gear) is frontend furniture.
+fn ff_grid_rows(ctx: &DispatchContext<'_>) -> Vec<ResultRow> {
+    let mut rows: Vec<ResultRow> = ctx
+        .pinned
+        .iter()
+        .map(|p| ResultRow {
+            title: p.name.clone(),
+            subtitle: p.path.clone(),
+            icon: String::new(),
+            kind: "grid-pin".to_string(),
+            action: RowAction::OpenPath { path: p.path.clone() },
+            secondary_actions: vec![RowAction::CopyText { text: p.path.clone() }],
+        })
+        .collect();
+    rows.push(ResultRow {
+        title: "添加".to_string(),
+        subtitle: "添加钉选项目".to_string(),
+        icon: String::new(),
+        kind: "grid-add".to_string(),
+        action: RowAction::NoAction,
+        secondary_actions: vec![],
+    });
+    rows
+}
+
+    // Directory mapping (spec §2.6): `/` -> My Computer, `~` -> the
+    // user's home directory. Exact matches only, both modes.
+    if parsed.raw == "/" {
+        return DispatchOutcome::Rows(vec![ResultRow {
+            title: "我的电脑".to_string(),
+            subtitle: "shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string(),
+            icon: String::new(),
+            kind: "single".to_string(),
+            action: RowAction::RunCommand {
+                command: "explorer.exe shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string(),
+            },
+            secondary_actions: vec![],
+        }]);
+    }
+    if parsed.raw == "~" {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(|h| h.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !home.is_empty() {
+            return DispatchOutcome::Rows(vec![ResultRow {
+                title: "用户目录".to_string(),
+                subtitle: home.clone(),
+                icon: String::new(),
+                kind: "single".to_string(),
+                action: RowAction::OpenPath { path: home },
+                secondary_actions: vec![],
+            }]);
+        }
+    }
+
+    // Custom directory mappings (spec §6.5): keyword -> path, exact
+    // match in both modes. Empty keywords are unused rows.
+    for m in &ctx.config.dir_mappings {
+        let kw = m.keyword.trim();
+        let path = m.path.trim();
+        if kw.is_empty() || path.is_empty() {
+            continue;
+        }
+        if kw.eq_ignore_ascii_case(parsed.raw.trim()) {
+            return DispatchOutcome::Rows(vec![ResultRow {
+                title: kw.to_string(),
+                subtitle: path.to_string(),
+                icon: String::new(),
+                kind: "single".to_string(),
+                action: RowAction::OpenPath { path: path.to_string() },
+                secondary_actions: vec![RowAction::OpenContainingFolder { path: path.to_string() }],
+            }]);
+        }
+    }
+
     // (c) Direct arithmetic: input ending in `=` whose prefix is a valid
     // expression, e.g. `6+6=`. A bare `6+6` (no `=`) is NOT arithmetic,
     // so it can still match a local file search. Invalid expressions
@@ -234,32 +314,36 @@ pub fn dispatch(ctx: &DispatchContext<'_>, input: &str) -> DispatchOutcome {
 
     // (d) ss / hl / ip entry rows, in both modes, prepended to the
     // default search rows for the raw input.
-    let entry: Option<ResultRow> = match first_word.to_lowercase().as_str() {
-        "ss" => Some(ResultRow {
+    let settings_kw = ctx.config.settings_keyword.trim().to_lowercase();
+    let entry: Option<ResultRow> = if first_word.to_lowercase() == settings_kw {
+        Some(ResultRow {
             title: "设置".to_string(),
             subtitle: "打开设置".to_string(),
             icon: String::new(),
             kind: "single".to_string(),
             action: RowAction::OpenSettings,
             secondary_actions: vec![],
-        }),
-        "hl" => Some(ResultRow {
-            title: "汇率查询".to_string(),
-            subtitle: "输入空格加内容查询".to_string(),
-            icon: String::new(),
-            kind: "single".to_string(),
-            action: RowAction::NoAction,
-            secondary_actions: vec![],
-        }),
-        "ip" => Some(ResultRow {
-            title: "IP 查询".to_string(),
-            subtitle: "输入空格加 IP 地址或域名查询".to_string(),
-            icon: String::new(),
-            kind: "single".to_string(),
-            action: RowAction::NoAction,
-            secondary_actions: vec![],
-        }),
-        _ => None,
+        })
+    } else {
+        match first_word.to_lowercase().as_str() {
+            "hl" => Some(ResultRow {
+                title: "汇率查询".to_string(),
+                subtitle: "输入空格加内容查询".to_string(),
+                icon: String::new(),
+                kind: "single".to_string(),
+                action: RowAction::NoAction,
+                secondary_actions: vec![],
+            }),
+            "ip" => Some(ResultRow {
+                title: "IP 查询".to_string(),
+                subtitle: "输入空格加 IP 地址或域名查询".to_string(),
+                icon: String::new(),
+                kind: "single".to_string(),
+                action: RowAction::NoAction,
+                secondary_actions: vec![],
+            }),
+            _ => None,
+        }
     };
     if let Some(entry) = entry {
         let mut rows = vec![entry];
@@ -317,6 +401,7 @@ mod tests {
             target: "https://example.test/search?q=%s".into(),
             browser: None,
             enabled: true,
+            builtin: false,
         });
         let plugins = PluginManager::new(std::env::temp_dir().join("local-launcher-none"));
         let search = SearchService::new(None, None, None);
@@ -341,6 +426,7 @@ mod tests {
             plugins: &plugins,
             search: &search,
             web_engines: &[],
+            pinned: &[],
         };
         // Web mode (Config::default is now web): a keyword returns a
         // single suggestion row, it does not act immediately.
@@ -373,6 +459,7 @@ mod tests {
             plugins: &plugins,
             search: &search,
             web_engines: &[],
+            pinned: &[],
         };
         match dispatch(&ctx, "6+6=") {
             DispatchOutcome::Rows(rows) => {
@@ -399,6 +486,7 @@ mod tests {
             plugins: &plugins,
             search: &search,
             web_engines: &[],
+            pinned: &[],
         };
         // No `=`: must NOT be treated as arithmetic; with no backend
         // it degrades to the guidance row, not a calc row.
@@ -443,6 +531,7 @@ mod tests {
             plugins: &plugins,
             search: &search,
             web_engines: &[],
+            pinned: &[],
         };
         for input in ["", "   "] {
             match dispatch(&ctx, input) {
@@ -464,6 +553,7 @@ mod tests {
             target: "notepad.exe".into(),
             browser: None,
             enabled: true,
+            builtin: false,
         });
         registry.register_keyword(Keyword {
             trigger: "say".into(),
@@ -472,6 +562,7 @@ mod tests {
             target: "hello".into(),
             browser: None,
             enabled: true,
+            builtin: false,
         });
         let plugins = PluginManager::new(std::env::temp_dir().join("local-launcher-none"));
         let search = SearchService::new(None, None, None);
@@ -481,6 +572,7 @@ mod tests {
             plugins: &plugins,
             search: &search,
             web_engines: &[],
+            pinned: &[],
         };
         match dispatch(&ctx, "run a.txt") {
             DispatchOutcome::Rows(rows) => {
@@ -514,6 +606,7 @@ mod tests {
             plugins: &plugins,
             search: &search,
             web_engines: &[],
+            pinned: &[],
         };
         match dispatch(&ctx, "bad arg") {
             DispatchOutcome::Rows(rows) => {
@@ -536,6 +629,7 @@ mod tests {
             plugins: &plugins,
             search: &search,
             web_engines: &[],
+            pinned: &[],
         };
         let input = format!("{}1=", "1+".repeat(150));
         assert!(input.len() > 200);
@@ -564,6 +658,7 @@ mod tests {
             plugins: &plugins,
             search: &search,
             web_engines: &engines,
+            pinned: &[],
         };
         match dispatch(&ctx, "somefile") {
             DispatchOutcome::Rows(rows) => {
@@ -588,6 +683,7 @@ mod tests {
             plugins: &plugins,
             search: &search,
             web_engines: &[],
+            pinned: &[],
         };
         match dispatch(&ctx, "somefile") {
             DispatchOutcome::Rows(rows) => {
@@ -613,6 +709,7 @@ mod tests {
             plugins: &plugins,
             search: &search,
             web_engines: &[],
+            pinned: &[],
         };
         let rows = match dispatch(&ctx, "hello") {
             DispatchOutcome::Rows(rows) => rows,
@@ -652,6 +749,7 @@ mod tests {
             plugins: &plugins,
             search: &search,
             web_engines: &[],
+            pinned: &[],
         };
         match dispatch(&ctx, "hit") {
             DispatchOutcome::Rows(rows) => assert_eq!(rows.len(), 5),
@@ -672,6 +770,7 @@ mod tests {
             plugins: &plugins,
             search: &search,
             web_engines: &[],
+            pinned: &[],
         };
         match dispatch(&ctx, "bd hello") {
             DispatchOutcome::Rows(rows) => {
@@ -696,6 +795,7 @@ mod tests {
             plugins: &plugins,
             search: &search,
             web_engines: &engines,
+            pinned: &[],
         };
         match dispatch(&ctx, "hello world") {
             DispatchOutcome::Rows(rows) => {
@@ -719,6 +819,7 @@ mod tests {
             plugins: &plugins,
             search: &search,
             web_engines: &engines,
+            pinned: &[],
         };
         match dispatch(&ctx, "ss") {
             DispatchOutcome::Rows(rows) => {
@@ -742,6 +843,7 @@ mod tests {
             plugins: &plugins,
             search: &search,
             web_engines: &engines,
+            pinned: &[],
         };
         match dispatch(&ctx, "hl 100") {
             DispatchOutcome::Rows(rows) => {
@@ -775,6 +877,7 @@ mod tests {
             plugins: &plugins,
             search: &search,
             web_engines: &[],
+            pinned: &[],
         };
         match dispatch(&ctx, "xcx") {
             DispatchOutcome::Rows(rows) => {
@@ -789,7 +892,9 @@ mod tests {
     }
 
     #[test]
-    fn ff_returns_placeholder_row() {
+    fn ff_shows_pin_grid_with_add_tile() {
+        // Spec §5.2: the `ff` grid is the user's own pins plus an add
+        // tile; with no pins it still opens (only the add tile).
         let (config, registry, plugins, search) = ctx_fixture();
         let ctx = DispatchContext {
             config: &config,
@@ -797,14 +902,104 @@ mod tests {
             plugins: &plugins,
             search: &search,
             web_engines: &[],
+            pinned: &[],
         };
         match dispatch(&ctx, "ff") {
             DispatchOutcome::Rows(rows) => {
                 assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0].title, "快捷启动");
-                assert_eq!(rows[0].subtitle, "未配置钉选项目");
+                assert_eq!(rows[0].title, "添加");
+                assert_eq!(rows[0].kind, "grid-add");
             }
-            other => panic!("expected ff row, got: {other:?}"),
+            other => panic!("expected ff grid, got: {other:?}"),
+        }
+        let pins = [
+            PinnedItem { name: "记事本".into(), path: r"C:\Windows\System32\notepad.exe".into() },
+            PinnedItem { name: "计算器".into(), path: r"C:\Windows\System32\calc.exe".into() },
+        ];
+        let ctx = DispatchContext {
+            config: &config,
+            registry: &registry,
+            plugins: &plugins,
+            search: &search,
+            web_engines: &[],
+            pinned: &pins,
+        };
+        match dispatch(&ctx, "ff") {
+            DispatchOutcome::Rows(rows) => {
+                assert_eq!(rows.len(), 3);
+                assert_eq!(rows[0].kind, "grid-pin");
+                assert_eq!(rows[0].title, "记事本");
+                assert!(matches!(rows[0].action, RowAction::OpenPath { .. }));
+                assert_eq!(rows[2].kind, "grid-add");
+            }
+            other => panic!("expected ff grid, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_input_shows_grid_only_when_quick_launch_enabled() {
+        // Spec §6.1: the quick-launch switch is OFF by default, so an
+        // empty query shows nothing; ON, it shows the pinned grid.
+        let (config, registry, plugins, search) = ctx_fixture();
+        let ctx = DispatchContext {
+            config: &config,
+            registry: &registry,
+            plugins: &plugins,
+            search: &search,
+            web_engines: &[],
+            pinned: &[],
+        };
+        match dispatch(&ctx, "") {
+            DispatchOutcome::Rows(rows) => assert!(rows.is_empty()),
+            other => panic!("expected empty rows, got: {other:?}"),
+        }
+        let mut on = config.clone();
+        on.quick_launch_enabled = true;
+        let ctx = DispatchContext {
+            config: &on,
+            registry: &registry,
+            plugins: &plugins,
+            search: &search,
+            web_engines: &[],
+            pinned: &[],
+        };
+        match dispatch(&ctx, "") {
+            DispatchOutcome::Rows(rows) => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].kind, "grid-add");
+            }
+            other => panic!("expected ff grid, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn directory_mapping_slash_and_tilde() {
+        // Spec §2.6: `/` maps to My Computer, `~` to the home directory.
+        let (config, registry, plugins, search) = ctx_fixture();
+        let ctx = DispatchContext {
+            config: &config,
+            registry: &registry,
+            plugins: &plugins,
+            search: &search,
+            web_engines: &[],
+            pinned: &[],
+        };
+        match dispatch(&ctx, "/") {
+            DispatchOutcome::Rows(rows) => {
+                assert_eq!(rows[0].title, "我的电脑");
+                assert!(matches!(rows[0].action, RowAction::RunCommand { .. }));
+            }
+            other => panic!("expected my-computer row, got: {other:?}"),
+        }
+        if std::env::var("USERPROFILE").is_err() && std::env::var("HOME").is_err() {
+            return; // no home on this runner; `~` row is skipped
+        }
+        match dispatch(&ctx, "~") {
+            DispatchOutcome::Rows(rows) => {
+                assert_eq!(rows[0].title, "用户目录");
+                assert!(matches!(rows[0].action, RowAction::OpenPath { .. }));
+            }
+            other => panic!("expected home row, got: {other:?}"),
         }
     }
 
@@ -817,6 +1012,7 @@ mod tests {
             plugins: &plugins,
             search: &search,
             web_engines: &[],
+            pinned: &[],
         };
         match dispatch(&ctx, "somefile") {
             DispatchOutcome::Rows(rows) => {

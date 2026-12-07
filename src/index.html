@@ -9,10 +9,26 @@
 <body>
   <main id="search-view">
     <div class="input-row">
-      <span id="mode-mark" title="网络模式" hidden>e</span>
+      <span id="mode-mark" title="网络搜索" hidden>
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.6"/>
+          <ellipse cx="12" cy="12" rx="4" ry="9" fill="none" stroke="currentColor" stroke-width="1.6"/>
+          <path d="M3.6 12h16.8M5.4 8.6c2.2 2.3 4.4 2.3 6.6 0s4.4-2.3 6.6 0M5.4 15.4c2.2-2.3 4.4-2.3 6.6 0s4.4 2.3 6.6 0" fill="none" stroke="currentColor" stroke-width="1.2"/>
+        </svg>
+      </span>
       <input id="query" type="text" autocomplete="off" spellcheck="false" />
     </div>
     <ul id="results"></ul>
+    <div id="grid-hint" hidden>
+      <span>快捷启动 · 点击打开 · 右键删除</span>
+      <button id="grid-gear" type="button" title="打开设置">⚙</button>
+    </div>
+    <div id="pin-form" hidden>
+      <input id="pin-name" type="text" placeholder="名称" />
+      <input id="pin-path" type="text" placeholder="完整路径（exe / 文件 / 文件夹）" />
+      <button id="pin-save" type="button">保存</button>
+      <button id="pin-cancel" type="button">取消</button>
+    </div>
     <div id="calc" hidden>
       <div id="calc-display">0</div>
       <div id="calc-keys"></div>
@@ -20,47 +36,135 @@
   </main>
 
   <main id="settings-view" hidden>
-    <h1>设置</h1>
+    <div class="settings-head">
+      <span class="settings-title">设置</span>
+    </div>
+    <nav id="settings-tabs" class="tabs"></nav>
+    <div id="settings-pages" class="pages">
+      <section class="page" data-page="help"></section>
+
+      <section class="page" data-page="features">
+        <h2>功能开关</h2>
+        <label><input id="cfg-quick-launch" type="checkbox" /> 快捷启动</label>
+        <p class="note">开启后，空输入框会直接显示钉选网格；关闭时输入 ff 仍然可用。</p>
+        <label><input id="cfg-four-sides" type="checkbox" /> 四边框</label>
+        <label><input id="cfg-navigation" type="checkbox" /> 综合导航</label>
+        <label><input id="cfg-chat-enabled" type="checkbox" /> 聊天传输</label>
+      </section>
+
+      <section class="page" data-page="general">
+        <h2>通用</h2>
+        <label><input id="cfg-autostart" type="checkbox" /> 开机启动</label>
+        <p id="autostart-state" class="note"></p>
+        <label>唤出快捷键 <input id="cfg-hotkey" type="text" /></label>
+        <p class="note">双击 Ctrl 请填 Ctrl+Ctrl；修改后需要重启程序生效。</p>
+        <label>快速打开设置关键字 <input id="cfg-settings-keyword" type="text" /></label>
+        <label>默认搜索
+          <select id="cfg-default-search">
+            <option value="web">网络</option>
+            <option value="local">本地</option>
+          </select>
+        </label>
+        <p class="note">Tab 切换网络/本地后会记住上次状态。</p>
+        <label><input id="cfg-quick-switch-at" type="checkbox" /> 快速切换：@ 到聊天/传文件模式</label>
+        <label><input id="cfg-quick-switch-tab" type="checkbox" /> 快速切换：Tab 切换网络/本地搜索</label>
+        <label><input id="cfg-hide-on-blur" type="checkbox" /> 失去焦点时隐藏</label>
+        <label><input id="cfg-show-tray" type="checkbox" /> 显示托盘图标</label>
+        <label>搜索结果数 <input id="cfg-max-results" type="number" min="5" max="100" /></label>
+        <label>显示结果数 <input id="cfg-display-results" type="number" min="1" max="30" /></label>
+        <label>搜索框位置 <button id="reset-position-btn" type="button">还原到默认位置</button></label>
+        <label>显示屏幕
+          <select id="cfg-monitor-mode">
+            <option value="mouse">鼠标所在屏幕</option>
+            <option value="primary">主屏幕</option>
+          </select>
+        </label>
+        <div class="config-row">
+          <button id="export-btn" type="button">导出配置</button>
+          <label class="file-label">导入配置 <input id="import-file" type="file" accept=".json" /></label>
+          <button id="reset-default-btn" type="button">恢复默认设置</button>
+        </div>
+        <p class="note">配置只保存在本机用户目录，不上传、不云同步。</p>
+      </section>
+
+      <section class="page" data-page="chat">
+        <h2>聊天传输</h2>
+        <p class="note">本页只保存设置值，聊天传输功能暂未实现。</p>
+        <label><input id="cfg-chat-switch" type="checkbox" /> 开启聊天传输（重启生效）</label>
+        <label>单聊主题
+          <select id="cfg-chat-theme-single">
+            <option value="black">黑色</option>
+            <option value="white">白色</option>
+          </select>
+        </label>
+        <label>群聊主题
+          <select id="cfg-chat-theme-group">
+            <option value="black">黑色</option>
+            <option value="white">白色</option>
+          </select>
+        </label>
+        <label><input id="cfg-chat-enter-send" type="checkbox" /> 回车键发送消息</label>
+        <label>文件接收目录 <input id="cfg-chat-receive-dir" type="text" /></label>
+        <label><input id="cfg-chat-video" type="checkbox" /> 小视频以消息发送</label>
+        <label><input id="cfg-chat-animation" type="checkbox" /> 窗口动画</label>
+        <button id="chat-clear-cache" type="button">清理缓存</button>
+      </section>
+
+      <section class="page" data-page="web">
+        <h2>网络搜索</h2>
+        <label><input id="cfg-search-suggestions" type="checkbox" /> 显示搜索建议</label>
+        <label>打开方式
+          <select id="cfg-browser">
+            <option value="edge">Microsoft Edge</option>
+            <option value="default">系统默认浏览器</option>
+          </select>
+        </label>
+        <h3>高级搜索触发词</h3>
+        <p class="note">用法：触发词 + 空格 + 内容；网址里的 %s 会替换成内容。只在网络模式生效。</p>
+        <table class="trigger-table" id="trigger-table">
+          <thead><tr><th>启用</th><th>触发词</th><th>名称</th><th>网址模板</th><th>操作</th></tr></thead>
+          <tbody id="trigger-rows"></tbody>
+        </table>
+        <button id="save-triggers-btn" type="button">保存触发词</button>
+      </section>
+
+      <section class="page" data-page="local">
+        <h2>本地搜索</h2>
+        <label><input id="cfg-case-sensitive" type="checkbox" /> 区分大小写</label>
+        <label>所在目录显示
+          <select id="cfg-dir-display">
+            <option value="always">总是显示</option>
+            <option value="never">不显示</option>
+          </select>
+        </label>
+        <label><input id="cfg-ctrl-enter-dir" type="checkbox" /> Ctrl+回车 打开所在目录</label>
+        <label><input id="cfg-arrow-dir" type="checkbox" /> 左右方向键 进退目录</label>
+        <label><input id="cfg-ctrl-preview" type="checkbox" /> 按住 Ctrl 快速预览</label>
+
+        <h3>目录映射</h3>
+        <p class="note">输入关键字直接进入对应位置。/ 和 ~ 是固定项。</p>
+        <table class="mapping-table">
+          <thead><tr><th>关键字</th><th>目标</th></tr></thead>
+          <tbody id="dir-map-rows"></tbody>
+        </table>
+        <button id="save-dir-map-btn" type="button">保存目录映射</button>
+
+        <h3>过滤</h3>
+        <p class="note">后缀过滤：以 | 分隔，格式为 *.后缀。目录过滤：每行一个路径。</p>
+        <label>后缀过滤 <input id="cfg-suffix-filter" type="text" /></label>
+        <label>目录过滤 <textarea id="cfg-dir-filter" rows="5"></textarea></label>
+        <button id="save-filter-btn" type="button">保存过滤表</button>
+      </section>
+
+      <section class="page" data-page="miniapps">
+        <h2>小程序</h2>
+        <p class="note">查看全部小程序的触发词是 xcx。以下小程序暂未接入功能。</p>
+        <div id="miniapp-list" class="miniapp-list"></div>
+      </section>
+
+      <section class="page" data-page="skin"></section>
+    </div>
     <p id="status" class="status"></p>
-    <section>
-      <h2>唤出与搜索</h2>
-      <label>唤出快捷键 <input id="cfg-hotkey" type="text" /></label>
-      <p class="note">双击 Ctrl：快捷键填 Ctrl+Ctrl；改快捷键后需重启生效。</p>
-      <label>最多显示结果数 <input id="cfg-max-results" type="number" min="5" max="100" /></label>
-      <label><input id="cfg-hide-on-blur" type="checkbox" /> 失去焦点时隐藏</label>
-      <label><input id="cfg-autostart" type="checkbox" /> 开机启动（默认关）</label>
-      <p id="autostart-state" class="note"></p>
-      <label><input id="cfg-show-tray" type="checkbox" /> 显示托盘图标</label>
-      <label>默认搜索
-        <select id="cfg-default-search">
-          <option value="local">本地</option>
-          <option value="web">网络</option>
-        </select>
-      </label>
-    </section>
-    <section>
-      <h2>本地搜索后端</h2>
-      <p class="note">优先级：Everything 本机 IPC → es.exe 命令行 → 自建索引兜底。只走本机，不开 HTTP/ETP 服务。</p>
-      <label><input id="cfg-everything-ipc" type="checkbox" /> 优先用 Everything 本机 IPC（需 Everything 正在运行）</label>
-      <label><input id="cfg-walk-fallback" type="checkbox" /> 启用自建索引兜底（找不到 Everything 时用）</label>
-      <label>兜底搜索目录 <input id="cfg-walk-roots" type="text" placeholder="留空 = 用户主目录；多个用分号分隔" /></label>
-    </section>
-    <section>
-      <h2>插件</h2>
-      <p class="note">插件只从本地 plugins/ 目录加载，不联网下载。停用后触发词立即失效。</p>
-      <ul id="plugin-list"></ul>
-    </section>
-    <section>
-      <h2>后端状态</h2>
-      <p id="backend-status" class="note"></p>
-    </section>
-    <section>
-      <h2>配置</h2>
-      <button id="export-btn">导出配置</button>
-      <label class="file-label">导入配置 <input id="import-file" type="file" accept=".json" /></label>
-      <p class="note">配置只保存在本机用户目录，不上传、不云同步。</p>
-    </section>
-    <button id="back-btn">返回搜索</button>
   </main>
 
   <script src="main.js"></script>

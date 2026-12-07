@@ -7,7 +7,7 @@
   },
   {
     "trigger": "bai",
-    "name": "百度搜索",
+    "name": "百度",
     "url_template": "https://www.baidu.com/s?wd=%s",
     "enabled": true
   },

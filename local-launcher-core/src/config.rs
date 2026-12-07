@@ -12,19 +12,20 @@ pub struct Config {
     /// Hotkey that summons the search box, e.g. "Ctrl+Ctrl".
     #[serde(default = "default_hotkey")]
     pub hotkey: String,
-    /// Max number of results shown, e.g. 30.
+    /// Max number of results fetched from the backend, e.g. 30.
     #[serde(default = "default_max_results")]
     pub max_results: usize,
     /// Hide the window when it loses focus.
     #[serde(default = "default_true")]
     pub hide_on_blur: bool,
-    /// Start with the OS. Default off (clean principle).
-    #[serde(default)]
+    /// Start with the OS (spec §6.2).
+    #[serde(default = "default_true")]
     pub autostart: bool,
-    /// Show a tray icon. Default off.
-    #[serde(default)]
+    /// Show a tray icon (spec §6.2).
+    #[serde(default = "default_true")]
     pub show_tray: bool,
     /// Default search mode when no trigger matches: "local" or "web".
+    /// Tab switches the current mode and the value is remembered.
     #[serde(default = "default_search_mode")]
     pub default_search: String,
     /// Remember the last search text across invocations.
@@ -41,16 +42,93 @@ pub struct Config {
     /// Roots for the walk fallback (empty = the user's home directory).
     #[serde(default)]
     pub walk_roots: Vec<String>,
-    /// Enable double-Ctrl to summon the search box (Windows hook).
+    /// Enable double-Ctrl to summon the search box (RegisterHotKey).
     #[serde(default = "default_true")]
     pub double_ctrl_enabled: bool,
     /// Max interval between the two Ctrl presses, in milliseconds.
     #[serde(default = "default_double_ctrl_interval_ms")]
     pub double_ctrl_interval_ms: u64,
+    /// Quick-launch grid on empty input (spec §5.2/§6.1). The `ff`
+    /// trigger works regardless; this switch only controls whether an
+    /// empty query shows the pinned grid. Default off (spec §6.1).
+    #[serde(default)]
+    pub quick_launch_enabled: bool,
+    /// Keyword that opens the settings entry row (spec §6.2).
+    #[serde(default = "default_settings_keyword")]
+    pub settings_keyword: String,
+    /// Quick switch `@` -> chat/transfer mode (value only, not implemented).
+    #[serde(default = "default_true")]
+    pub quick_switch_at: bool,
+    /// Quick switch Tab -> network/local search (spec §6.2).
+    #[serde(default = "default_true")]
+    pub quick_switch_tab: bool,
+    /// Max number of result rows shown at once (spec §6.2).
+    #[serde(default = "default_display_results")]
+    pub display_results: usize,
+    /// Web search suggestions on (spec §6.4).
+    #[serde(default = "default_true")]
+    pub search_suggestions: bool,
+    /// Browser used for opening web results: "edge" or "default".
+    #[serde(default = "default_browser")]
+    pub browser: String,
+    /// Local search matches case (spec §6.5, unchecked by default).
+    #[serde(default)]
+    pub case_sensitive: bool,
+    /// Show the containing directory on local rows (spec §6.5).
+    #[serde(default = "default_dir_display")]
+    pub dir_display: String,
+    /// Ctrl+Enter opens the highlighted item's containing folder.
+    #[serde(default = "default_true")]
+    pub ctrl_enter_opens_dir: bool,
+    /// Left/right arrow keys navigate in/out of directories.
+    #[serde(default = "default_true")]
+    pub arrow_keys_navigate_dir: bool,
+    /// Hold Ctrl to quickly preview local items (spec §6.5).
+    #[serde(default = "default_true")]
+    pub ctrl_preview: bool,
+    /// Suffix filter, `*.ext` entries separated by `|` (spec §2.4).
+    #[serde(default = "default_suffix_filter")]
+    pub suffix_filter: String,
+    /// Directory filter, one path per line (spec §2.4).
+    #[serde(default = "default_dir_filter")]
+    pub dir_filter: Vec<String>,
+    /// Custom directory mappings (spec §6.5): keyword -> path.
+    #[serde(default = "default_dir_mappings")]
+    pub dir_mappings: Vec<DirMapping>,
+    /// Feature switch: four-side frame (value only, not implemented).
+    #[serde(default)]
+    pub four_sides_enabled: bool,
+    /// Feature switch: comprehensive navigation (value only).
+    #[serde(default)]
+    pub navigation_enabled: bool,
+    /// Chat/transfer switch (value only, not implemented).
+    #[serde(default = "default_true")]
+    pub chat_enabled: bool,
+    /// Chat single-chat theme: "black" | "white".
+    #[serde(default = "default_theme_single")]
+    pub chat_theme_single: String,
+    /// Chat group-chat theme: "black" | "white".
+    #[serde(default = "default_theme_group")]
+    pub chat_theme_group: String,
+    /// Enter sends chat messages (value only).
+    #[serde(default = "default_true")]
+    pub chat_enter_send: bool,
+    /// Chat file receive directory (value only).
+    #[serde(default = "default_chat_receive_dir")]
+    pub chat_receive_dir: String,
+    /// Send short videos as chat messages (value only, unchecked).
+    #[serde(default)]
+    pub chat_short_video_as_message: bool,
+    /// Chat window animation (value only).
+    #[serde(default = "default_true")]
+    pub chat_window_animation: bool,
+    /// Which monitor shows the search bar: "mouse" | "primary".
+    #[serde(default = "default_monitor_mode")]
+    pub monitor_mode: String,
 }
 
 fn default_double_ctrl_interval_ms() -> u64 {
-    500
+    379
 }
 
 fn default_hotkey() -> String {
@@ -65,6 +143,44 @@ fn default_true() -> bool {
 fn default_search_mode() -> String {
     "web".to_string()
 }
+fn default_settings_keyword() -> String {
+    "ss".to_string()
+}
+fn default_display_results() -> usize {
+    9
+}
+fn default_browser() -> String {
+    "edge".to_string()
+}
+fn default_dir_display() -> String {
+    "always".to_string()
+}
+fn default_theme_single() -> String {
+    "black".to_string()
+}
+fn default_theme_group() -> String {
+    "white".to_string()
+}
+fn default_chat_receive_dir() -> String {
+    r"C:\Users\Detach\Desktop".to_string()
+}
+fn default_monitor_mode() -> String {
+    "mouse".to_string()
+}
+pub(crate) fn default_suffix_filter() -> String {
+    "*.lnk|*.sdf|*.tlg|*.tlg.1|*.tlg.2|*.tlg.3|*.dll".to_string()
+}
+pub(crate) fn default_dir_filter() -> Vec<String> {
+    vec![
+        r"C:\WINDOWS".to_string(),
+        r"C:\ProgramData".to_string(),
+        r"C:\$Recycle.Bin".to_string(),
+        r"C:\Users\39537\AppData".to_string(),
+    ]
+}
+fn default_dir_mappings() -> Vec<DirMapping> {
+    (0..5).map(|_| DirMapping::default()).collect()
+}
 
 impl Default for Config {
     fn default() -> Self {
@@ -72,8 +188,8 @@ impl Default for Config {
             hotkey: default_hotkey(),
             max_results: default_max_results(),
             hide_on_blur: true,
-            autostart: false,
-            show_tray: false,
+            autostart: true,
+            show_tray: true,
             default_search: default_search_mode(),
             remember_last_query: false,
             everything_ipc: true,
@@ -81,6 +197,31 @@ impl Default for Config {
             walk_roots: vec![],
             double_ctrl_enabled: true,
             double_ctrl_interval_ms: default_double_ctrl_interval_ms(),
+            quick_launch_enabled: false,
+            settings_keyword: default_settings_keyword(),
+            quick_switch_at: true,
+            quick_switch_tab: true,
+            display_results: default_display_results(),
+            search_suggestions: true,
+            browser: default_browser(),
+            case_sensitive: false,
+            dir_display: default_dir_display(),
+            ctrl_enter_opens_dir: true,
+            arrow_keys_navigate_dir: true,
+            ctrl_preview: true,
+            suffix_filter: default_suffix_filter(),
+            dir_filter: default_dir_filter(),
+            dir_mappings: default_dir_mappings(),
+            four_sides_enabled: false,
+            navigation_enabled: false,
+            chat_enabled: true,
+            chat_theme_single: default_theme_single(),
+            chat_theme_group: default_theme_group(),
+            chat_enter_send: true,
+            chat_receive_dir: default_chat_receive_dir(),
+            chat_short_video_as_message: false,
+            chat_window_animation: true,
+            monitor_mode: default_monitor_mode(),
         }
     }
 }
@@ -100,6 +241,9 @@ pub struct Keyword {
     pub browser: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Built-in rows cannot be deleted from the advanced-search table.
+    #[serde(default)]
+    pub builtin: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +285,15 @@ impl SearchEngine {
         self.url_template
             .replace("%s", &url_encode(query.trim()))
     }
+}
+
+/// A custom directory mapping keyword (spec §6.5). Empty keyword = unused.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DirMapping {
+    #[serde(default)]
+    pub keyword: String,
+    #[serde(default)]
+    pub path: String,
 }
 
 /// Minimal percent-encoding for a query string (no external crates).
@@ -209,6 +362,7 @@ mod tests {
             target: "https://example.test/search?q=%s".into(),
             browser: None,
             enabled: true,
+            builtin: false,
         };
         assert_eq!(
             k.resolve("hello world"),
@@ -226,6 +380,7 @@ mod tests {
             target: "notepad.exe".into(),
             browser: None,
             enabled: true,
+            builtin: false,
         };
         assert_eq!(k.resolve("a.txt"), "notepad.exe a.txt");
         assert_eq!(k.resolve(""), "notepad.exe");
@@ -251,15 +406,50 @@ mod tests {
         assert_eq!(cfg.hotkey, "Ctrl+Ctrl");
         assert_eq!(cfg.max_results, 30);
         assert!(cfg.hide_on_blur);
-        assert!(!cfg.autostart);
-        assert!(!cfg.show_tray);
+        assert!(cfg.autostart);
+        assert!(cfg.show_tray);
         assert_eq!(cfg.default_search, "web");
         assert!(!cfg.remember_last_query);
         assert!(cfg.everything_ipc);
         assert!(!cfg.walk_fallback_enabled);
         assert!(cfg.walk_roots.is_empty());
         assert!(cfg.double_ctrl_enabled);
-        assert_eq!(cfg.double_ctrl_interval_ms, 500);
+        assert_eq!(cfg.double_ctrl_interval_ms, 379);
+        assert_eq!(cfg.settings_keyword, "ss");
+        assert!(cfg.quick_switch_at);
+        assert!(cfg.quick_switch_tab);
+        assert_eq!(cfg.display_results, 9);
+        assert!(cfg.search_suggestions);
+        assert_eq!(cfg.browser, "edge");
+        assert!(!cfg.case_sensitive);
+        assert_eq!(cfg.dir_display, "always");
+        assert!(cfg.ctrl_enter_opens_dir);
+        assert!(cfg.arrow_keys_navigate_dir);
+        assert!(cfg.ctrl_preview);
+        assert_eq!(
+            cfg.suffix_filter,
+            "*.lnk|*.sdf|*.tlg|*.tlg.1|*.tlg.2|*.tlg.3|*.dll"
+        );
+        assert_eq!(
+            cfg.dir_filter,
+            vec![
+                r"C:\WINDOWS",
+                r"C:\ProgramData",
+                r"C:\$Recycle.Bin",
+                r"C:\Users\39537\AppData"
+            ]
+        );
+        assert_eq!(cfg.dir_mappings.len(), 5);
+        assert!(!cfg.four_sides_enabled);
+        assert!(!cfg.navigation_enabled);
+        assert!(cfg.chat_enabled);
+        assert_eq!(cfg.chat_theme_single, "black");
+        assert_eq!(cfg.chat_theme_group, "white");
+        assert!(cfg.chat_enter_send);
+        assert_eq!(cfg.chat_receive_dir, r"C:\Users\Detach\Desktop");
+        assert!(!cfg.chat_short_video_as_message);
+        assert!(cfg.chat_window_animation);
+        assert_eq!(cfg.monitor_mode, "mouse");
     }
 
     #[test]
@@ -364,6 +554,13 @@ mod tests {
         assert!(!cfg.walk_fallback_enabled);
         assert!(cfg.walk_roots.is_empty());
         assert!(cfg.double_ctrl_enabled);
-        assert_eq!(cfg.double_ctrl_interval_ms, 500);
+        assert_eq!(cfg.double_ctrl_interval_ms, 379);
+        assert_eq!(cfg.settings_keyword, "ss");
+        assert_eq!(cfg.display_results, 9);
+        assert!(cfg.search_suggestions);
+        assert_eq!(cfg.browser, "edge");
+        assert_eq!(cfg.dir_filter.len(), 4);
+        assert_eq!(cfg.dir_mappings.len(), 5);
+        assert!(cfg.chat_enabled);
     }
 }

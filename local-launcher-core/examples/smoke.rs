@@ -60,6 +60,7 @@ fn main() {
         plugins: &plugins,
         search: &search,
         web_engines: &enabled_engines,
+        pinned: &[],
     };
 
     // 1. Default web search: "bd hello" is NOT a trigger; it shows the
@@ -129,6 +130,7 @@ fn main() {
         plugins: &plugins,
         search: &search,
         web_engines: &enabled_engines,
+        pinned: &[],
     };
     match dispatch(&ctx, "Cargo") {
         local_launcher_core::DispatchOutcome::Rows(rows) => {

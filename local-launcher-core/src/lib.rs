@@ -11,13 +11,15 @@
 pub mod calc;
 pub mod config;
 pub mod dispatcher;
+pub mod pinned;
 pub mod plugin;
 pub mod registry;
 pub mod search;
 
 pub use calc::{eval as eval_arithmetic, format_result as format_arithmetic_result};
-pub use config::{Config, Keyword, SearchEngine};
+pub use config::{Config, DirMapping, Keyword, SearchEngine};
 pub use dispatcher::{dispatch, DispatchOutcome, ParsedInput};
+pub use pinned::{load_pinned, save_pinned, PinnedItem};
 pub use plugin::{PluginManager, PluginManifest, PluginOutcome, ResultRow, RowAction};
 pub use registry::{Registry, RegistryConflict, TriggerTarget};
 pub use search::{

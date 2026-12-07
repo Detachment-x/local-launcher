@@ -108,12 +108,12 @@ pub mod everything_ipc {
     /// Build the WM_COPYDATA payload for a QUERY2W query.
     /// `reply_hwnd` is our reply window; `reply_copydata_message` is 0,
     /// so the reply arrives as WM_COPYDATA with dwData == 0.
-    pub fn build_query2_bytes(reply_hwnd: u32, query: &str, max_results: u32) -> Vec<u8> {
+    pub fn build_query2_bytes(reply_hwnd: u32, query: &str, max_results: u32, match_case: bool) -> Vec<u8> {
         let mut buf = Vec::with_capacity(28 + query.len() * 2 + 2);
         for v in [
             reply_hwnd,
             0u32, // reply_copydata_message
-            0u32, // search_flags: default matching
+            if match_case { 1u32 } else { 0u32 }, // search_flags: 0x1 = MATCHCASE
             0u32, // offset
             max_results,
             OUR_REQUEST_FLAGS,
@@ -344,7 +344,8 @@ pub mod everything_ipc {
 
         #[test]
         fn query2_bytes_layout() {
-            let b = build_query2_bytes(0x1234, "ab", 30);
+            let b = build_query2_bytes(0x1234, "ab", 30, false);
+            let bc = build_query2_bytes(0x1234, "ab", 30, true);
             assert_eq!(b.len(), 28 + 3 * 2);
             assert_eq!(u32::from_le_bytes(b[0..4].try_into().unwrap()), 0x1234);
             assert_eq!(u32::from_le_bytes(b[16..20].try_into().unwrap()), 30);
@@ -353,6 +354,8 @@ pub mod everything_ipc {
                 OUR_REQUEST_FLAGS
             );
             assert_eq!(u16::from_le_bytes(b[28..30].try_into().unwrap()), b'a' as u16);
+            assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 0);
+            assert_eq!(u32::from_le_bytes(bc[8..12].try_into().unwrap()), 1);
         }
 
         #[test]
@@ -446,20 +449,20 @@ pub trait SearchBackend: Send + Sync {
 }
 
 /// Excluded directory prefixes (spec §2.4), case-insensitive.
-/// The fourth entry is the current user's %APPDATA%, read at runtime.
+/// The four rows come straight from the settings table; the fourth row
+/// is the old user name kept verbatim, so it only filters that exact
+/// path (spec §8.6).
 pub fn excluded_dir_prefixes() -> Vec<String> {
-    let mut v = vec![
-        "c:\\windows".to_string(),
-        "c:\\programdata".to_string(),
-        "c:\\$recycle.bin".to_string(),
-    ];
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let a = appdata.trim().to_lowercase();
-        if !a.is_empty() {
-            v.push(a);
-        }
-    }
-    v
+    crate::config::default_dir_filter()
+}
+
+/// Parse the shipped suffix-filter string into its entries.
+pub fn default_suffix_list() -> Vec<String> {
+    crate::config::default_suffix_filter()
+        .split('|')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 fn normalize_path_for_prefix(path: &str) -> String {
@@ -472,6 +475,10 @@ fn normalize_path_for_prefix(path: &str) -> String {
 /// applications (notepad.exe, calc.exe, ...). Anything deeper under
 /// `C:\Windows` — WinSxS, CatRoot, ... — stays excluded.
 pub fn is_excluded_path(path: &str) -> bool {
+    is_excluded_path_with(path, &excluded_dir_prefixes())
+}
+
+pub fn is_excluded_path_with(path: &str, dirs: &[String]) -> bool {
     let lower = normalize_path_for_prefix(path);
     for dir in ["c:\\windows\\system32", "c:\\windows\\syswow64"] {
         if lower == dir {
@@ -483,8 +490,8 @@ pub fn is_excluded_path(path: &str) -> bool {
             }
         }
     }
-    excluded_dir_prefixes().iter().any(|prefix| {
-        let p = prefix.trim_end_matches('\\').to_lowercase();
+    dirs.iter().any(|prefix| {
+        let p = prefix.trim().trim_end_matches('\\').to_lowercase();
         lower == p || lower.starts_with(&format!("{p}\\"))
     })
 }
@@ -493,16 +500,27 @@ pub fn is_excluded_path(path: &str) -> bool {
 /// .lnk / .sdf / .tlg / .tlg.1 / .tlg.2 / .tlg.3 / .dll, or any
 /// extension starting with .tlg (e.g. .tlg.1, .tlg.bak).
 pub fn is_excluded_suffix(name: &str) -> bool {
+    is_excluded_suffix_with(name, &default_suffix_list())
+}
+
+pub fn is_excluded_suffix_with(name: &str, suffixes: &[String]) -> bool {
     let lower = name.to_lowercase();
-    for suf in [".lnk", ".sdf", ".tlg", ".tlg.1", ".tlg.2", ".tlg.3", ".dll"] {
-        if lower.ends_with(suf) {
-            return true;
+    suffixes.iter().any(|raw| {
+        let s = raw.trim().to_lowercase();
+        if s.is_empty() {
+            return false;
         }
-    }
-    // Any extension starting with `.tlg`: a '.' followed by "tlg".
-    lower
-        .char_indices()
-        .any(|(i, c)| c == '.' && lower[i + 1..].starts_with("tlg"))
+        if let Some(ext) = s.strip_prefix("*.") {
+            if ext == "tlg" {
+                // The spec ships *.tlg plus its numbered variants; keep
+                // the whole .tlg* family excluded (e.g. .tlg.bak).
+                return lower.contains(".tlg");
+            }
+            lower.ends_with(ext)
+        } else {
+            lower.ends_with(&s)
+        }
+    })
 }
 
 /// Sort tier: 0 = executable, 1 = other file, 2 = directory.
@@ -559,8 +577,17 @@ fn has_exact_exe_match(hits: &[FileHit], query: &str) -> bool {
 
 /// Unified post-filter + sort + truncate, applied by
 /// `SearchService::query` to every backend's results.
-pub fn filter_sort_truncate(mut hits: Vec<FileHit>, max: usize) -> Vec<FileHit> {
-    hits.retain(|h| !is_excluded_suffix(&h.name) && !is_excluded_path(&h.path));
+pub fn filter_sort_truncate(hits: Vec<FileHit>, max: usize) -> Vec<FileHit> {
+    filter_sort_truncate_with(hits, max, &default_suffix_list(), &excluded_dir_prefixes())
+}
+
+pub fn filter_sort_truncate_with(
+    mut hits: Vec<FileHit>,
+    max: usize,
+    suffixes: &[String],
+    dirs: &[String],
+) -> Vec<FileHit> {
+    hits.retain(|h| !is_excluded_suffix_with(&h.name, suffixes) && !is_excluded_path_with(&h.path, dirs));
     sort_hits(&mut hits);
     hits.truncate(max);
     hits
@@ -572,12 +599,15 @@ pub fn filter_sort_truncate(mut hits: Vec<FileHit>, max: usize) -> Vec<FileHit> 
 pub struct EverythingIpcBackend {
     /// How long to wait for Everything's reply.
     pub timeout: std::time::Duration,
+    /// Case-sensitive matching (Everything search flag 0x1).
+    pub match_case: bool,
 }
 
 impl Default for EverythingIpcBackend {
     fn default() -> Self {
         EverythingIpcBackend {
             timeout: std::time::Duration::from_secs(5),
+            match_case: false,
         }
     }
 }
@@ -733,7 +763,7 @@ mod win32_ipc {
         }
     }
 
-    pub fn run_ipc_query(query: &str, max_results: u32, timeout: Duration) -> Result<Vec<u8>, String> {
+    pub fn run_ipc_query(query: &str, max_results: u32, timeout: Duration, match_case: bool) -> Result<Vec<u8>, String> {
         let _ = REPLY.get_or_init(|| Mutex::new(None));
         if let Some(m) = REPLY.get() {
             *m.lock().unwrap() = None;
@@ -805,6 +835,7 @@ mod win32_ipc {
                 reply_hwnd as u32,
                 query,
                 max_results,
+                match_case,
             );
             let cds = CopyDataStruct {
                 dw_data: everything_ipc::IPC_COPYDATA_QUERY2W as usize,
@@ -887,9 +918,10 @@ impl SearchBackend for EverythingIpcBackend {
                 .unwrap();
             let q = query.to_string();
             let timeout = self.timeout;
+            let match_case = self.match_case;
             let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
             std::thread::spawn(move || {
-                let res = win32_ipc::run_ipc_query(&q, max as u32, timeout);
+                let res = win32_ipc::run_ipc_query(&q, max as u32, timeout, match_case);
                 let _ = tx.send(res);
             });
             match rx.recv_timeout(timeout + std::time::Duration::from_secs(2)) {
@@ -1015,6 +1047,8 @@ impl SearchBackend for EverythingCliBackend {
 #[derive(Debug, Clone)]
 pub struct WalkBackend {
     pub roots: Vec<PathBuf>,
+    /// Case-sensitive matching for the walk fallback.
+    pub match_case: bool,
     index: Arc<Mutex<Option<Vec<FileHit>>>>,
 }
 
@@ -1022,6 +1056,7 @@ impl WalkBackend {
     pub fn new(roots: Vec<PathBuf>) -> Self {
         WalkBackend {
             roots,
+            match_case: false,
             index: Arc::new(Mutex::new(None)),
         }
     }
@@ -1096,7 +1131,8 @@ impl SearchBackend for WalkBackend {
         if query.trim().is_empty() {
             return Ok(vec![]);
         }
-        let needle = query.trim().to_lowercase();
+        let needle = query.trim();
+        let needle_lower = needle.to_lowercase();
         let mut guard = self.index.lock().unwrap();
         if guard.is_none() {
             let built = Self::build_index(&self.roots);
@@ -1108,7 +1144,12 @@ impl SearchBackend for WalkBackend {
             if out.len() >= max {
                 break;
             }
-            if hit.name.to_lowercase().contains(&needle) {
+            let matched = if self.match_case {
+                hit.name.contains(needle)
+            } else {
+                hit.name.to_lowercase().contains(&needle_lower)
+            };
+            if matched {
                 out.push(hit.clone());
             }
         }
@@ -1123,6 +1164,9 @@ pub struct SearchService {
     pub ipc: Option<EverythingIpcBackend>,
     pub cli: Option<EverythingCliBackend>,
     pub fallback: Option<WalkBackend>,
+    pub case_sensitive: bool,
+    pub excluded_suffixes: Vec<String>,
+    pub excluded_dirs: Vec<String>,
 }
 
 impl SearchService {
@@ -1131,7 +1175,31 @@ impl SearchService {
         cli: Option<EverythingCliBackend>,
         fallback: Option<WalkBackend>,
     ) -> Self {
-        SearchService { ipc, cli, fallback }
+        SearchService {
+            ipc,
+            cli,
+            fallback,
+            case_sensitive: false,
+            excluded_suffixes: default_suffix_list(),
+            excluded_dirs: excluded_dir_prefixes(),
+        }
+    }
+
+    /// Apply the local-search settings from config (spec §2.4 / §6.5).
+    pub fn with_filters(
+        mut self,
+        case_sensitive: bool,
+        suffix_filter: &str,
+        dir_filter: &[String],
+    ) -> Self {
+        self.case_sensitive = case_sensitive;
+        self.excluded_suffixes = suffix_filter
+            .split('|')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.excluded_dirs = dir_filter.to_vec();
+        self
     }
 
     pub fn status(&self) -> BackendStatus {
@@ -1176,11 +1244,15 @@ impl SearchService {
         // 1. IPC: a QueryFailed (timeout / parse failure) falls through
         // to the next backend instead of returning the error; a
         // BackendUnavailable (Everything not detected) is skipped too.
-        if let Some(ipc) = &self.ipc {
+        let ipc = self.ipc.map(|mut b| {
+            b.match_case = self.case_sensitive;
+            b
+        });
+        if let Some(ipc) = ipc.as_ref() {
             if ipc.available() {
                 match ipc.query(query, fetch_max) {
                     Ok(hits) => {
-                        let mut merged = filter_sort_truncate(hits, max);
+                        let mut merged = filter_sort_truncate_with(hits, max, &self.excluded_suffixes, &self.excluded_dirs);
                         // Executable boost: the primary query can be
                         // swamped by folders sharing the app's name
                         // (299 matches for "notepad"), so the real
@@ -1192,11 +1264,11 @@ impl SearchService {
                         if !has_exact_exe_match(&merged, query) {
                             let exe_q = format!("{query}.exe");
                             if let Ok(exe_hits) = ipc.query(&exe_q, 10) {
-                                let mut exe = filter_sort_truncate(exe_hits, max);
+                                let mut exe = filter_sort_truncate_with(exe_hits, max, &self.excluded_suffixes, &self.excluded_dirs);
                                 exe.retain(|h| hit_tier(h) == 0);
                                 if !exe.is_empty() {
                                     exe.append(&mut merged);
-                                    merged = filter_sort_truncate(exe, max);
+                                    merged = filter_sort_truncate_with(exe, max, &self.excluded_suffixes, &self.excluded_dirs);
                                 }
                             }
                         }
@@ -1210,16 +1282,21 @@ impl SearchService {
         if let Some(cli) = &self.cli {
             if cli.available() {
                 match cli.query(query, fetch_max) {
-                    Ok(hits) => return Ok(filter_sort_truncate(hits, max)),
+                    Ok(hits) => return Ok(filter_sort_truncate_with(hits, max, &self.excluded_suffixes, &self.excluded_dirs)),
                     Err(_) => {}
                 }
             }
         }
         // 3. Walk fallback.
-        if let Some(fb) = &self.fallback {
+        let fallback = self.fallback.as_ref().map(|b| {
+            let mut c = b.clone();
+            c.match_case = self.case_sensitive;
+            c
+        });
+        if let Some(fb) = fallback.as_ref() {
             if fb.available() {
                 match fb.query(query, fetch_max) {
-                    Ok(hits) => return Ok(filter_sort_truncate(hits, max)),
+                    Ok(hits) => return Ok(filter_sort_truncate_with(hits, max, &self.excluded_suffixes, &self.excluded_dirs)),
                     Err(_) => {}
                 }
             }

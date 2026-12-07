@@ -5,15 +5,17 @@
     "type": "url",
     "target": "https://v.qq.com/x/search/?q=%s",
     "browser": null,
-    "enabled": true
+    "enabled": true,
+    "builtin": true
   },
   {
     "trigger": "github",
-    "name": "GitHub搜索",
+    "name": "GitHub 搜索",
     "type": "url",
     "target": "https://github.com/search?utf8=✓&q=%s",
     "browser": null,
-    "enabled": true
+    "enabled": true,
+    "builtin": false
   },
   {
     "trigger": "huaban",
@@ -21,15 +23,17 @@
     "type": "url",
     "target": "http://huaban.com/search/?q=%s",
     "browser": null,
-    "enabled": true
+    "enabled": true,
+    "builtin": false
   },
   {
     "trigger": "bili",
-    "name": "Bilibili搜索",
+    "name": "Bilibili 搜索",
     "type": "url",
     "target": "https://search.bilibili.com/all?keyword=%s",
     "browser": null,
-    "enabled": true
+    "enabled": true,
+    "builtin": false
   },
   {
     "trigger": "bai",
@@ -37,7 +41,8 @@
     "type": "url",
     "target": "https://www.baidu.com/s?wd=%s",
     "browser": null,
-    "enabled": true
+    "enabled": true,
+    "builtin": true
   },
   {
     "trigger": "ban",
@@ -45,7 +50,8 @@
     "type": "url",
     "target": "https://www.semiee.com/search?searchModel=%s",
     "browser": null,
-    "enabled": true
+    "enabled": true,
+    "builtin": false
   },
   {
     "trigger": "lc",
@@ -53,7 +59,8 @@
     "type": "url",
     "target": "https://so.szlcsc.com/global.html?k=%s",
     "browser": null,
-    "enabled": true
+    "enabled": true,
+    "builtin": false
   },
   {
     "trigger": "ggxs",
@@ -61,7 +68,8 @@
     "type": "url",
     "target": "https://scholar.google.com/scholar?hl=enas_sdt=0%2C5&q=%s",
     "browser": null,
-    "enabled": true
+    "enabled": true,
+    "builtin": true
   },
   {
     "trigger": "zw",
@@ -69,7 +77,8 @@
     "type": "url",
     "target": "https://kns.cnki.net/kns8/DefaultResult/Index?dbcode=SCDB&crossDbcodes=SU&kw=%s",
     "browser": null,
-    "enabled": true
+    "enabled": true,
+    "builtin": true
   },
   {
     "trigger": "doi",
@@ -77,7 +86,8 @@
     "type": "url",
     "target": "https://doi.org/%s",
     "browser": null,
-    "enabled": true
+    "enabled": true,
+    "builtin": false
   },
   {
     "trigger": "tb",
@@ -85,7 +95,8 @@
     "type": "url",
     "target": "http://s.taobao.com/search?q=%s",
     "browser": null,
-    "enabled": true
+    "enabled": true,
+    "builtin": true
   },
   {
     "trigger": "wx",
@@ -93,6 +104,7 @@
     "type": "url",
     "target": "http://weixin.sogou.com/weixin?type=2&query=%s",
     "browser": null,
-    "enabled": true
+    "enabled": true,
+    "builtin": true
   }
 ]

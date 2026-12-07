@@ -8,9 +8,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use local_launcher_core::{
-    dispatch, Config, EverythingIpcBackend, Keyword, PluginManager, Registry, ResultRow,
-    RowAction, SearchEngine, SearchService, BackendStatus,
+    dispatch, Config, EverythingIpcBackend, Keyword, PinnedItem, PluginManager, Registry,
+    ResultRow, RowAction, SearchEngine, SearchService, BackendStatus,
 };
+use local_launcher_core::{load_pinned, save_pinned};
 use local_launcher_core::config::{load_json_or_default, save_json};
 use local_launcher_core::dispatcher::DispatchContext;
 use local_launcher_core::search::{EverythingCliBackend, WalkBackend};
@@ -33,6 +34,7 @@ struct AppCore {
     registry: Registry,
     plugins: PluginManager,
     search: SearchService,
+    pinned: Vec<PinnedItem>,
 }
 
 impl AppCore {
@@ -81,6 +83,7 @@ impl AppCore {
 
         let cli = EverythingCliBackend::discover().map(EverythingCliBackend::new);
         let search = Self::build_search(&config, cli);
+        let pinned = load_pinned(&data_dir.join("pinned.json"));
 
         AppCore {
             data_dir,
@@ -90,6 +93,7 @@ impl AppCore {
             registry,
             plugins,
             search,
+            pinned,
         }
     }
 
@@ -117,6 +121,7 @@ impl AppCore {
             None
         };
         SearchService::new(ipc, cli, fallback)
+            .with_filters(config.case_sensitive, &config.suffix_filter, &config.dir_filter)
     }
 
     /// Rebuild the search service after a config change (e.g. the user
@@ -166,6 +171,7 @@ fn query(input: String, mode: String, state: State<'_, CoreState>) -> QueryRespo
         plugins: &core.plugins,
         search: &core.search,
         web_engines: &engines,
+        pinned: &core.pinned,
     };
     let outcome = match dispatch(&ctx, &input) {
         local_launcher_core::DispatchOutcome::Rows(rows) => QueryResponse::Rows { rows },
@@ -204,8 +210,8 @@ fn fill_icons(rows: &mut [ResultRow]) {
 #[tauri::command]
 fn set_window_height(app: AppHandle, height: u32) -> Result<(), String> {
     if let Some(w) = app.get_webview_window("main") {
-        let h = height.clamp(180, 900);
-        w.set_size(tauri::LogicalSize::new(900, h))
+        let h = height.clamp(80, 720);
+        w.set_size(tauri::LogicalSize::new(800, h))
             .map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -224,46 +230,138 @@ fn set_default_search(mode: String, state: State<'_, CoreState>) -> Result<(), S
 }
 
 #[tauri::command]
+fn add_pinned(name: String, path: String, state: State<'_, CoreState>) -> Result<(), String> {
+    let mut core = state.0.lock().unwrap();
+    let name = name.trim().to_string();
+    let path = path.trim().to_string();
+    if name.is_empty() || path.is_empty() {
+        return Err("名称和路径不能为空".to_string());
+    }
+    // Duplicate names are pointless in a grid.
+    if core.pinned.iter().any(|p| p.name == name) {
+        return Err("已有同名钉选项目".to_string());
+    }
+    core.pinned.push(PinnedItem { name, path });
+    persist_pinned(&core)?;
+    Ok(())
+}
+
+#[tauri::command]
+fn remove_pinned(name: String, state: State<'_, CoreState>) -> Result<(), String> {
+    let mut core = state.0.lock().unwrap();
+    let before = core.pinned.len();
+    core.pinned.retain(|p| p.name != name);
+    if core.pinned.len() == before {
+        return Err("没有这个钉选项目".to_string());
+    }
+    persist_pinned(&core)?;
+    Ok(())
+}
+
+fn persist_pinned(core: &AppCore) -> Result<(), String> {
+    save_pinned(&core.data_dir.join("pinned.json"), &core.pinned)
+}
+
+#[tauri::command]
 fn eval_calc(expr: String) -> Result<String, String> {
     let value = local_launcher_core::eval_arithmetic(&expr)?;
     Ok(local_launcher_core::format_arithmetic_result(value))
 }
 
 /// Position the search bar: horizontally centered, upper area of the
-/// primary monitor (matches the observed floating-bar placement).
-/// Call before every show so a resized window does not drift.
+/// configured monitor (mouse screen by default, spec §6.2). Called
+/// before every show so a resized window does not drift.
 pub(crate) fn place_search_bar(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
-        if let Ok(Some(monitor)) = w.primary_monitor() {
-            let scale = monitor.scale_factor();
-            let size = monitor.size();
-            let logical_w = size.width as f64 / scale;
-            let x = ((logical_w - 900.0) / 2.0).max(0.0);
-            let _ = w.set_position(tauri::LogicalPosition::new(x, 200.0));
+        let mode = app
+            .try_state::<CoreState>()
+            .map(|s| s.0.lock().unwrap().config.monitor_mode.clone())
+            .unwrap_or_else(|| "mouse".to_string());
+        if mode == "primary" {
+            position_on_primary(&w);
+        } else {
+            position_on_cursor_monitor(&w);
         }
     }
 }
 
+fn position_on_primary(w: &tauri::WebviewWindow) {
+    if let Ok(Some(monitor)) = w.primary_monitor() {
+        let scale = monitor.scale_factor();
+        let size = monitor.size();
+        let logical_w = size.width as f64 / scale;
+        let x = ((logical_w - 800.0) / 2.0).max(0.0);
+        let _ = w.set_position(tauri::LogicalPosition::new(x, 200.0));
+    }
+}
+
+fn position_on_cursor_monitor(w: &tauri::WebviewWindow) {
+    let Ok(cursor) = w.cursor_position() else {
+        position_on_primary(w);
+        return;
+    };
+    let Ok(monitors) = w.available_monitors() else {
+        position_on_primary(w);
+        return;
+    };
+    let target = monitors.into_iter().find(|m| {
+        let pos = m.position();
+        let size = m.size();
+        let left = pos.x as f64;
+        let top = pos.y as f64;
+        let right = left + size.width as f64;
+        let bottom = top + size.height as f64;
+        cursor.x >= left && cursor.x < right && cursor.y >= top && cursor.y < bottom
+    });
+    let Some(m) = target else {
+        position_on_primary(w);
+        return;
+    };
+    let scale = m.scale_factor();
+    let left = m.position().x as f64;
+    let top = m.position().y as f64;
+    let width = m.size().width as f64;
+    let x = left + ((width - 800.0 * scale) / 2.0).max(0.0);
+    let y = top + 200.0 * scale;
+    let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
+}
+
 #[tauri::command]
-fn perform_action(action: RowAction, app: AppHandle) -> Result<(), String> {
+fn perform_action(
+    action: RowAction,
+    app: AppHandle,
+    state: State<'_, CoreState>,
+) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
     match action {
-        RowAction::OpenUrl { url } => app
-            .opener()
-            .open_url(url, None::<&str>)
-            .map_err(|e| e.to_string()),
+        RowAction::OpenUrl { url } => {
+            let browser = state.0.lock().unwrap().config.browser.clone();
+            open_url_with_browser(&app, &url, &browser)
+        }
         RowAction::OpenPath { path } => app
             .opener()
             .open_path(path, None::<&str>)
             .map_err(|e| e.to_string()),
         RowAction::OpenContainingFolder { path } => {
-            let folder = PathBuf::from(&path)
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or(path);
-            app.opener()
-                .open_path(folder, None::<&str>)
-                .map_err(|e| e.to_string())
+            #[cfg(windows)]
+            {
+                // Spec §2.6: Ctrl+Enter opens the folder and selects the file.
+                std::process::Command::new("explorer.exe")
+                    .arg(format!("/select,{path}"))
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+            #[cfg(not(windows))]
+            {
+                let folder = PathBuf::from(&path)
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or(path);
+                app.opener()
+                    .open_path(folder, None::<&str>)
+                    .map_err(|e| e.to_string())
+            }
         }
         RowAction::RunCommand { command } => {
             // Run detached; the user explicitly triggered this command.
@@ -283,12 +381,56 @@ fn perform_action(action: RowAction, app: AppHandle) -> Result<(), String> {
     }
 }
 
+/// Open a URL with the configured browser (spec §6.4/§3.6). When Edge
+/// is selected it is launched explicitly; otherwise the OS default is used.
+fn open_url_with_browser(app: &AppHandle, url: &str, browser: &str) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    if browser.eq_ignore_ascii_case("edge") {
+        #[cfg(windows)]
+        {
+            let candidates = [
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            ];
+            for c in candidates {
+                if std::path::Path::new(c).is_file() {
+                    return std::process::Command::new(c)
+                        .arg(url)
+                        .spawn()
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                }
+            }
+            if let Some(local) = std::env::var_os("LOCALAPPDATA")
+                .map(|p| PathBuf::from(p).join(r"Microsoft\Edge\Application\msedge.exe"))
+            {
+                if local.is_file() {
+                    return std::process::Command::new(local)
+                        .arg(url)
+                        .spawn()
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                }
+            }
+            return std::process::Command::new("msedge.exe")
+                .arg(url)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+        }
+    }
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Serialize)]
 struct StateView {
     config: Config,
     keywords: Vec<Keyword>,
     engines: Vec<SearchEngine>,
     plugins: Vec<local_launcher_core::PluginManifest>,
+    pinned: Vec<PinnedItem>,
     backend_status: BackendStatus,
     conflicts: Vec<ConflictView>,
     data_dir: String,
@@ -311,6 +453,7 @@ fn get_state(state: State<'_, CoreState>) -> StateView {
         keywords: core.keywords.clone(),
         engines: core.engines.clone(),
         plugins: core.plugins.manifests.clone(),
+        pinned: core.pinned.clone(),
         backend_status: core.search.status(),
         conflicts: core
             .registry
@@ -340,6 +483,35 @@ fn set_config(config: Config, state: State<'_, CoreState>) -> Result<(), String>
     if let Err(e) = autostart::set_autostart(config.autostart) {
         eprintln!("autostart: {e}");
     }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_keywords(keywords: Vec<Keyword>, state: State<'_, CoreState>) -> Result<(), String> {
+    let mut core = state.0.lock().unwrap();
+    core.keywords = keywords;
+    save_json(&core.data_dir.join("keywords.json"), &core.keywords)
+        .map_err(|e| e.to_string())?;
+    core.rebuild_registry();
+    Ok(())
+}
+
+#[tauri::command]
+fn reset_config(state: State<'_, CoreState>) -> Result<(), String> {
+    let mut core = state.0.lock().unwrap();
+    core.config = Config::default();
+    save_json(&core.data_dir.join("config.json"), &core.config)
+        .map_err(|e| e.to_string())?;
+    core.rebuild_search();
+    if let Err(e) = autostart::set_autostart(core.config.autostart) {
+        eprintln!("autostart: {e}");
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn reset_window_position(app: AppHandle) -> Result<(), String> {
+    place_search_bar(&app);
     Ok(())
 }
 
@@ -425,8 +597,9 @@ fn show_window(app: AppHandle) -> Result<(), String> {
 
 /// Parse a hotkey string like "Ctrl+Space" / "Alt+W" into a global shortcut.
 /// v1 supports a single key combination. "Ctrl+Ctrl" (double-Ctrl) is
-/// NOT parsed here: it is handled by the low-level keyboard hook in
-/// `double_ctrl.rs` (Windows), which parse_hotkey() cannot express.
+/// NOT parsed here: it is handled by the RegisterHotKey/WM_HOTKEY
+/// double-press detector in `double_ctrl.rs` (Windows), which
+/// parse_hotkey() cannot express.
 fn parse_hotkey(s: &str) -> Option<Shortcut> {
     let parts: Vec<&str> = s.split('+').map(|p| p.trim()).collect();
     if parts.is_empty() {
@@ -520,6 +693,7 @@ const EMBEDDED_FILES: &[(&str, &[u8])] = &[
     ("data/keywords.json", include_bytes!("../../data/keywords.json")),
     ("data/search-engines.json", include_bytes!("../../data/search-engines.json")),
     ("data/plugins.json", include_bytes!("../../data/plugins.json")),
+    ("data/pinned.json", include_bytes!("../../data/pinned.json")),
     ("plugins/calc/manifest.json", include_bytes!("../../plugins/calc/manifest.json")),
     ("plugins/calc/calc.py", include_bytes!("../../plugins/calc/calc.py")),
     ("plugins/notes/manifest.json", include_bytes!("../../plugins/notes/manifest.json")),
@@ -617,7 +791,9 @@ pub fn run() {
                 })
                 .build(),
         );
-    } else {
+    } else if !hotkey_text.trim().eq_ignore_ascii_case("ctrl+ctrl") {
+        // Ctrl+Ctrl is handled by the dedicated double-press hotkey
+        // path below, not by this single-combination parser.
         eprintln!("hotkey '{hotkey_text}' could not be parsed; summon via tray icon");
     }
 
@@ -628,6 +804,9 @@ pub fn run() {
             perform_action,
             get_state,
             set_config,
+            set_keywords,
+            reset_config,
+            reset_window_position,
             set_plugin_enabled,
             export_config,
             import_config,
@@ -635,7 +814,9 @@ pub fn run() {
             show_window,
             set_window_height,
             set_default_search,
-            eval_calc
+            eval_calc,
+            add_pinned,
+            remove_pinned
         ])
         .setup(move |app| {
             // First run after install: show the window once, so the
@@ -651,7 +832,7 @@ pub fn run() {
                 }
             }
             // Double-Ctrl summon: if the configured hotkey is Ctrl+Ctrl,
-            // the low-level hook (Windows) handles it; the global
+            // a RegisterHotKey/WM_HOTKEY thread handles it; the global
             // shortcut plugin above is skipped for that value because
             // parse_hotkey() cannot express a double press.
             #[cfg(windows)]
@@ -673,60 +854,78 @@ pub fn run() {
                     }
                 }
             }
-            // Tray icon (default window icon) with Show / Settings / Quit.
-            use tauri::menu::{MenuBuilder, MenuItemBuilder};
-            use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-            let show = MenuItemBuilder::with_id("show", "显示搜索框").build(app)?;
-            let settings =
-                MenuItemBuilder::with_id("settings", "设置").build(app)?;
-            let quit = MenuItemBuilder::with_id("quit", "退出").build(app)?;
-            let menu = MenuBuilder::new(app)
-                .items(&[&show, &settings, &quit])
-                .build()?;
-            // Tray needs an explicit icon; use the bundled default icon.
-            let icon = app
-                .default_window_icon()
-                .cloned()
-                .expect("bundle icon missing");
-            let _tray = TrayIconBuilder::new()
-                .icon(icon)
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id().as_ref() {
-                    "show" => {
-                        place_search_bar(app);
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
+            // Tray icon (spec §6.8): seven items. The four feature entries
+            // are placeholders until those features exist; Settings,
+            // Restart and Quit are functional.
+            let show_tray = app
+                .try_state::<CoreState>()
+                .map(|s| s.0.lock().unwrap().config.show_tray)
+                .unwrap_or(false);
+            if show_tray {
+                use tauri::menu::{MenuBuilder, MenuItemBuilder};
+                use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+                let skin_center = MenuItemBuilder::with_id("skin-center", "皮肤中心").build(app)?;
+                let skin_maker = MenuItemBuilder::with_id("skin-maker", "皮肤制作工具").build(app)?;
+                let help = MenuItemBuilder::with_id("help", "使用帮助").build(app)?;
+                let official_group = MenuItemBuilder::with_id("official-group", "官方群").build(app)?;
+                let settings = MenuItemBuilder::with_id("settings", "设置").build(app)?;
+                let restart = MenuItemBuilder::with_id("restart", "重新启动").build(app)?;
+                let quit = MenuItemBuilder::with_id("quit", "退出").build(app)?;
+                let menu = MenuBuilder::new(app)
+                    .items(&[
+                        &skin_center,
+                        &skin_maker,
+                        &help,
+                        &official_group,
+                        &settings,
+                        &restart,
+                        &quit,
+                    ])
+                    .build()?;
+                // Tray needs an explicit icon; use the bundled default icon.
+                let icon = app
+                    .default_window_icon()
+                    .cloned()
+                    .expect("bundle icon missing");
+                let _tray = TrayIconBuilder::new()
+                    .icon(icon)
+                    .menu(&menu)
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app, event| match event.id().as_ref() {
+                        "settings" => {
+                            place_search_bar(app);
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                                let _ = w.emit("open-settings", ());
+                            }
                         }
-                    }
-                    "settings" => {
-                        place_search_bar(app);
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                            let _ = w.emit("open-settings", ());
+                        "restart" => {
+                            if let Ok(exe) = std::env::current_exe() {
+                                let _ = std::process::Command::new(exe).spawn();
+                            }
+                            app.exit(0);
                         }
-                    }
-                    "quit" => app.exit(0),
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        let app = tray.app_handle();
-                        place_search_bar(&app);
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
+                        "quit" => app.exit(0),
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            let app = tray.app_handle();
+                            place_search_bar(&app);
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
                         }
-                    }
-                })
-                .build(app)?;
+                    })
+                    .build(app)?;
+            }
 
             // Hide on blur (if configured).
             if let Some(window) = app.get_webview_window("main") {
@@ -759,7 +958,7 @@ mod tests {
     fn parse_hotkey_valid_combinations() {
         // W-TAU-09: single combinations parse; "Ctrl+Ctrl" cannot be
         // expressed as one shortcut and must return None (it is handled
-        // by the double-Ctrl hook instead).
+        // by the RegisterHotKey double-press detector instead).
         assert!(parse_hotkey("Ctrl+Space").is_some());
         assert!(parse_hotkey("Alt+X").is_some());
         assert!(parse_hotkey("Shift+Tab").is_some());

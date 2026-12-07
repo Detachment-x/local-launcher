@@ -10,7 +10,6 @@ mod win {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
-    type HWND = isize;
     type HICON = isize;
     type HBITMAP = isize;
     type HDC = isize;

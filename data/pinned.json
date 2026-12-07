@@ -1,0 +1,7 @@
+[
+  { "name": "记事本", "path": "C:\\Windows\\System32\\notepad.exe" },
+  { "name": "计算器", "path": "C:\\Windows\\System32\\calc.exe" },
+  { "name": "命令提示符", "path": "C:\\Windows\\System32\\cmd.exe" },
+  { "name": "控制面板", "path": "C:\\Windows\\System32\\control.exe" },
+  { "name": "任务管理器", "path": "C:\\Windows\\System32\\taskmgr.exe" }
+]

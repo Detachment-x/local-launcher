@@ -114,6 +114,7 @@ mod tests {
             target: "https://example.test/?q=%s".into(),
             browser: None,
             enabled: true,
+            builtin: false,
         }
     }
 

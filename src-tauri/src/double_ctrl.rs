@@ -1,39 +1,33 @@
 //! Double-Ctrl to summon the search box (Windows only).
 //!
-//! A low-level keyboard hook (`WH_KEYBOARD_LL`) watches for two
-//! presses of either Ctrl key in quick succession (default 500 ms).
-//! The hook never swallows keys: it always calls `CallNextHookEx`.
-//! Holding Ctrl down does NOT count twice — only fresh key-down
-//! events after a key-up are counted, so key repeat cannot trigger it.
+//! This replicates the original launcher's mechanism: the Ctrl key is
+//! registered as a system hotkey (`RegisterHotKey` with `MOD_CONTROL`,
+//! vk=0), and each press arrives as a `WM_HOTKEY` message. Two presses
+//! within a short window (51..379 ms, matching the original) toggle the
+//! search bar. No keyboard hook, no polling, no key logging.
 //!
-//! The hook runs on its own thread with its own message pump; the
-//! toggle itself is done through the Tauri `AppHandle`, which is
-//! thread-safe. No keystrokes are recorded or logged.
+//! The hotkey is registered on a dedicated thread with its own message
+//! pump: `RegisterHotKey(NULL, ...)` posts `WM_HOTKEY` to the calling
+//! thread's queue, so the thread primes its queue, registers the hotkey
+//! and then immediately enters a `GetMessageW` loop. Holding Ctrl down
+//! only produces one `WM_HOTKEY` (hotkeys do not auto-repeat), so a
+//! double press strictly requires press, release, press.
 
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 
-const WH_KEYBOARD_LL: i32 = 13;
-const WM_KEYDOWN: usize = 0x0100;
-const WM_KEYUP: usize = 0x0101;
-const WM_SYSKEYDOWN: usize = 0x0104;
-const WM_SYSKEYUP: usize = 0x0105;
-const VK_LCONTROL: u32 = 0xA2;
-const VK_RCONTROL: u32 = 0xA3;
-const VK_CONTROL: u32 = 0x11;
+const WM_HOTKEY: u32 = 0x0312;
+const MOD_CONTROL: u32 = 0x0002;
+/// Private hotkey id for the Ctrl key. Values 0x0000..0xBFFF are valid.
+const DOUBLE_CTRL_HOTKEY_ID: i32 = 0x4C4C;
+/// Debounce: presses closer than this are treated as bounce/repeat and
+/// rejected (the original rejects intervals below 51 ms).
+const DEBOUNCE_MS: u32 = 51;
+/// Default upper bound for a double press (the original accepts
+/// 51..379 ms; 379 is also the shipped config default).
+const DEFAULT_MAX_INTERVAL_MS: u32 = 379;
 
 type HWND = isize;
-type HINSTANCE = isize;
-
-#[repr(C)]
-struct KbdLlHookStruct {
-    vk_code: u32,
-    scan_code: u32,
-    flags: u32,
-    time: u32,
-    extra_info: usize,
-}
 
 #[repr(C)]
 struct Msg {
@@ -49,52 +43,64 @@ struct Msg {
 
 #[link(name = "user32")]
 extern "system" {
-    fn SetWindowsHookExW(id_hook: i32, lpfn: usize, hmod: HINSTANCE, thread_id: u32) -> isize;
-    fn CallNextHookEx(hhk: isize, n_code: i32, wparam: usize, lparam: isize) -> isize;
-    fn UnhookWindowsHookEx(hhk: isize) -> i32;
+    fn RegisterHotKey(hwnd: HWND, id: i32, modifiers: u32, vk: u32) -> i32;
+    fn UnregisterHotKey(hwnd: HWND, id: i32) -> i32;
     fn GetMessageW(msg: *mut Msg, hwnd: HWND, min: u32, max: u32) -> i32;
-    fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
+    fn PeekMessageW(msg: *mut Msg, hwnd: HWND, min: u32, max: u32, remove: u32) -> i32;
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetTickCount() -> u32;
 }
 
-/// Pure double-press state machine, extracted so the timing rule is
-/// unit-testable without a Windows hook: a fresh Ctrl key-down counts
-/// as the second press only if the previous press was within
-/// `interval` and Ctrl was released in between (holding Ctrl down
-/// never counts twice). No keystrokes are recorded.
-#[derive(Debug, Default)]
-struct DoublePress {
-    last_press: Option<Instant>,
-    ctrl_down: bool,
+/// Result of feeding one Ctrl press into the double-press detector.
+#[derive(Debug, PartialEq, Eq)]
+enum PressOutcome {
+    /// This press starts (or restarts) the timing window.
+    First { last_tick: u32 },
+    /// This press completes a double press.
+    Double,
 }
 
-impl DoublePress {
-    /// Feed a fresh key-down. Returns true when this press completes a
-    /// double press. On a toggle the stored press time is deliberately
-    /// left at the first press (the hook's long-standing behaviour):
-    /// a third quick press toggles again.
-    fn key_down(&mut self, now: Instant, interval: Duration) -> bool {
-        if self.ctrl_down {
-            return false;
-        }
-        self.ctrl_down = true;
-        if let Some(last) = self.last_press {
-            if now.duration_since(last) <= interval {
-                return true;
+/// Pure double-press classifier, unit-testable without Windows.
+///
+/// `last_tick` is the `GetTickCount` value recorded for the previous
+/// press, or `None` if this is the first press. `now` is the current
+/// `GetTickCount` value. `max_interval_ms` is the configured upper
+/// bound (379 ms to match the original).
+///
+/// A press counts as the second half of a double press only when
+/// `51 <= delta <= max_interval_ms`. Faster than 51 ms is debounce
+/// (rejected), slower than `max_interval_ms` restarts the window. On a
+/// confirmed double press the previous timestamp is deliberately kept
+/// (the original's behaviour: a third quick press toggles again).
+fn classify_press(
+    last_tick: Option<u32>,
+    now: u32,
+    max_interval_ms: u32,
+) -> PressOutcome {
+    let max_interval_ms = max_interval_ms.max(DEBOUNCE_MS);
+    match last_tick {
+        None => PressOutcome::First { last_tick: now },
+        Some(last) => {
+            let delta = now.wrapping_sub(last);
+            // Unsigned arithmetic mirrors the original binary exactly:
+            // reject when (delta - 51) > (max - 51), i.e. delta < 51 or
+            // delta > max.
+            let threshold = max_interval_ms.wrapping_sub(DEBOUNCE_MS);
+            if delta.wrapping_sub(DEBOUNCE_MS) > threshold {
+                PressOutcome::First { last_tick: now }
+            } else {
+                PressOutcome::Double
             }
         }
-        self.last_press = Some(now);
-        false
-    }
-
-    fn key_up(&mut self) {
-        self.ctrl_down = false;
     }
 }
 
 struct DoubleCtrlState {
     app: Option<AppHandle>,
-    press: DoublePress,
-    interval: Duration,
+    last_tick: Option<u32>,
+    max_interval_ms: u32,
 }
 
 static STATE: OnceLock<Mutex<DoubleCtrlState>> = OnceLock::new();
@@ -103,8 +109,8 @@ fn state() -> &'static Mutex<DoubleCtrlState> {
     STATE.get_or_init(|| {
         Mutex::new(DoubleCtrlState {
             app: None,
-            press: DoublePress::default(),
-            interval: Duration::from_millis(500),
+            last_tick: None,
+            max_interval_ms: DEFAULT_MAX_INTERVAL_MS,
         })
     })
 }
@@ -121,61 +127,23 @@ fn toggle_window(app: &AppHandle) {
     }
 }
 
-unsafe extern "system" fn hook_proc(n_code: i32, wparam: usize, lparam: isize) -> isize {
-    if n_code >= 0 {
-        let kb = &*(lparam as *const KbdLlHookStruct);
-        if kb.vk_code == VK_LCONTROL || kb.vk_code == VK_RCONTROL || kb.vk_code == VK_CONTROL {
-            let mut st = state().lock().unwrap();
-            match wparam {
-                WM_KEYDOWN | WM_SYSKEYDOWN => {
-                    let now = Instant::now();
-                    let interval = st.interval;
-                    if st.press.key_down(now, interval) {
-                        if let Some(app) = st.app.clone() {
-                            // Drop the lock before touching the window.
-                            drop(st);
-                            toggle_window(&app);
-                            return CallNextHookEx(0, n_code, wparam, lparam);
-                        }
-                        // No app attached yet (not reachable via
-                        // spawn_double_ctrl): treat this press as the new
-                        // reference time, matching the old fall-through.
-                        st.press.last_press = Some(now);
-                    }
-                }
-                WM_KEYUP | WM_SYSKEYUP => {
-                    st.press.key_up();
-                }
-                _ => {}
-            }
-        }
-    }
-    CallNextHookEx(0, n_code, wparam, lparam)
-}
-
-/// Install the double-Ctrl hook on a dedicated thread (with its own
-/// message pump, which a low-level hook requires). Call once at
-/// startup when the configured hotkey is `Ctrl+Ctrl`.
+/// Register Ctrl as a hotkey and run the message pump that turns
+/// `WM_HOTKEY` presses into double-press toggles. Call once at startup
+/// when the configured hotkey is `Ctrl+Ctrl`.
 pub fn spawn_double_ctrl(app: AppHandle, interval_ms: u64) {
     {
         let mut st = state().lock().unwrap();
         st.app = Some(app);
-        st.interval = Duration::from_millis(interval_ms.max(100).min(2000));
-        st.press = DoublePress::default();
+        // The original uses a fixed 51..379 ms window; honor the config
+        // only as the upper bound (default 379) and keep the 51 ms
+        // debounce. Clamp to a sane range.
+        st.max_interval_ms = interval_ms.clamp(DEBOUNCE_MS as u64, 5000) as u32;
+        st.last_tick = None;
     }
     std::thread::spawn(|| unsafe {
-        let instance = GetModuleHandleW(std::ptr::null());
-        let hook = SetWindowsHookExW(
-            WH_KEYBOARD_LL,
-            hook_proc as *const () as usize,
-            instance,
-            0,
-        );
-        if hook == 0 {
-            eprintln!("double-Ctrl hook could not be installed; use the tray icon or another hotkey");
-            return;
-        }
-        // Message pump: required for the hook to receive events.
+        // `RegisterHotKey(NULL, ...)` delivers WM_HOTKEY to this
+        // thread's queue, so the queue must exist first and the thread
+        // must pump it.
         let mut msg = Msg {
             hwnd: 0,
             message: 0,
@@ -186,13 +154,36 @@ pub fn spawn_double_ctrl(app: AppHandle, interval_ms: u64) {
             pt_y: 0,
             l_private: 0,
         };
+        let _ = PeekMessageW(&mut msg, 0, 0, 0, 0);
+        // vk=0 with MOD_CONTROL registers "the Ctrl key itself".
+        let ok = RegisterHotKey(0, DOUBLE_CTRL_HOTKEY_ID, MOD_CONTROL, 0);
+        if ok == 0 {
+            eprintln!("double-Ctrl hotkey could not be registered; use the tray icon or another hotkey");
+            return;
+        }
         loop {
             let ret = GetMessageW(&mut msg, 0, 0, 0);
             if ret <= 0 {
                 break;
             }
+            if msg.message == WM_HOTKEY && msg.wparam as i32 == DOUBLE_CTRL_HOTKEY_ID {
+                let now = GetTickCount();
+                let (outcome, app) = {
+                    let mut st = state().lock().unwrap();
+                    let outcome = classify_press(st.last_tick, now, st.max_interval_ms);
+                    if let PressOutcome::First { last_tick } = outcome {
+                        st.last_tick = Some(last_tick);
+                    }
+                    (outcome, st.app.clone())
+                };
+                if outcome == PressOutcome::Double {
+                    if let Some(app) = app {
+                        toggle_window(&app);
+                    }
+                }
+            }
         }
-        let _ = UnhookWindowsHookEx(hook);
+        let _ = UnregisterHotKey(0, DOUBLE_CTRL_HOTKEY_ID);
     });
 }
 
@@ -200,56 +191,63 @@ pub fn spawn_double_ctrl(app: AppHandle, interval_ms: u64) {
 mod tests {
     use super::*;
 
-    fn press_at(base: Instant, delta_ms: u64) -> Instant {
-        base + Duration::from_millis(delta_ms)
+    #[test]
+    fn first_press_records_tick() {
+        assert_eq!(
+            classify_press(None, 1000, 379),
+            PressOutcome::First { last_tick: 1000 }
+        );
     }
 
     #[test]
-    fn double_press_within_interval_toggles() {
-        // W-DCT-01: two fresh presses within the interval toggle;
-        // at exactly the interval it still counts (<=), past it not.
-        let interval = Duration::from_millis(500);
-        for (delta_ms, expected) in [
-            (0, true),
-            (100, true),
-            (500, true),
-            (501, false),
-            (1000, false),
-        ] {
-            let mut p = DoublePress::default();
-            let t0 = Instant::now();
-            assert!(!p.key_down(t0, interval), "first press must not toggle");
-            p.key_up();
+    fn double_press_within_window_confirms() {
+        // 51..379 ms inclusive is accepted.
+        for delta in [51, 100, 379] {
             assert_eq!(
-                p.key_down(press_at(t0, delta_ms), interval),
-                expected,
-                "delta {delta_ms} ms"
+                classify_press(Some(1000), 1000 + delta, 379),
+                PressOutcome::Double,
+                "delta {delta} ms"
             );
         }
-        // A longer configured interval accepts a 600 ms gap.
-        let mut p = DoublePress::default();
-        let t0 = Instant::now();
-        assert!(!p.key_down(t0, Duration::from_millis(1000)));
-        p.key_up();
-        assert!(p.key_down(press_at(t0, 600), Duration::from_millis(1000)));
     }
 
     #[test]
-    fn holding_ctrl_does_not_count_twice() {
-        // W-DCT-02: key-down while Ctrl is already down is ignored;
-        // only a fresh press after key-up can complete the double.
-        let interval = Duration::from_millis(500);
-        let mut p = DoublePress::default();
-        let t0 = Instant::now();
-        assert!(!p.key_down(t0, interval));
-        // Still held down: repeated key-down events do nothing.
-        assert!(!p.key_down(press_at(t0, 100), interval));
-        assert!(!p.key_down(press_at(t0, 200), interval));
-        p.key_up();
-        assert!(p.key_down(press_at(t0, 300), interval));
-        // Preserved hook behaviour: a third quick press toggles again
-        // (the stored time stays at the first press).
-        p.key_up();
-        assert!(p.key_down(press_at(t0, 400), interval));
+    fn too_fast_is_debounced_and_resets() {
+        // Below 51 ms is treated as a new first press.
+        assert_eq!(
+            classify_press(Some(1000), 1000 + 50, 379),
+            PressOutcome::First { last_tick: 1050 }
+        );
+    }
+
+    #[test]
+    fn too_slow_resets_window() {
+        assert_eq!(
+            classify_press(Some(1000), 1000 + 380, 379),
+            PressOutcome::First { last_tick: 1380 }
+        );
+    }
+
+    #[test]
+    fn tick_wraparound_is_handled() {
+        // GetTickCount wraps around 2^32; a delta that crosses the wrap
+        // must still classify correctly.
+        let last = u32::MAX - 20; // effectively 20 ms before wrap
+        let now = 30; // 50 ms after wrap -> delta 50? 30 + 21 = 51 actually
+        // delta = 30.wrapping_sub(u32::MAX-20) = 30 + 21 = 51
+        assert_eq!(classify_press(Some(last), now, 379), PressOutcome::Double);
+    }
+
+    #[test]
+    fn configured_upper_bound_is_honored() {
+        assert_eq!(
+            classify_press(Some(1000), 1000 + 600, 1000),
+            PressOutcome::Double
+        );
+        assert_eq!(
+            classify_press(Some(1000), 1000 + 1001, 1000),
+            PressOutcome::First { last_tick: 2001 }
+        );
     }
 }
+

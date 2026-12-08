@@ -18,6 +18,8 @@ use local_launcher_core::search::{EverythingCliBackend, WalkBackend};
 
 #[cfg(windows)]
 mod double_ctrl;
+#[cfg(windows)]
+mod single_instance;
 mod autostart;
 mod file_icon;
 use serde::{Deserialize, Serialize};
@@ -39,8 +41,9 @@ struct AppCore {
 
 impl AppCore {
     fn load(data_dir: PathBuf, plugins_root: PathBuf) -> Self {
-        let config: Config =
+        let mut config: Config =
             load_json_or_default(&data_dir.join("config.json"));
+        migrate_config(&mut config);
         let keywords: Vec<Keyword> =
             load_json_or_default(&data_dir.join("keywords.json"));
         let engines: Vec<SearchEngine> =
@@ -473,6 +476,12 @@ fn get_state(state: State<'_, CoreState>) -> StateView {
 #[tauri::command]
 fn set_config(config: Config, state: State<'_, CoreState>) -> Result<(), String> {
     let mut core = state.0.lock().unwrap();
+    let mut config = config;
+    // If the user saves with the tray off, remember it as a deliberate
+    // choice so the startup migration never silently re-enables it.
+    if !config.show_tray && !config.show_tray_explicit {
+        config.show_tray_explicit = true;
+    }
     core.config = config.clone();
     save_json(&core.data_dir.join("config.json"), &config)
         .map_err(|e| e.to_string())?;
@@ -558,6 +567,10 @@ fn import_config(bundle: String, state: State<'_, CoreState>) -> Result<(), Stri
         serde_json::from_str(&bundle).map_err(|e| format!("invalid config file: {e}"))?;
     let mut core = state.0.lock().unwrap();
     if let Some(config) = parsed.config {
+        let mut config = config;
+        if !config.show_tray && !config.show_tray_explicit {
+            config.show_tray_explicit = true;
+        }
         core.config = config.clone();
         save_json(&core.data_dir.join("config.json"), &config)
             .map_err(|e| e.to_string())?;
@@ -759,7 +772,34 @@ fn resolve_data_dir() -> (PathBuf, PathBuf) {
     (root.join("data"), root.join("plugins"))
 }
 
+/// Startup migration for stale config files written by older builds.
+///
+/// v1.0.0 wrote `show_tray:false` on first run even though both the
+/// shipped `data/config.json` and the code default are true, and
+/// `ensure_first_run` never overwrites an existing file, so the stale
+/// value stuck and the tray never appeared. Restore the default unless
+/// the user explicitly turned the tray off (`show_tray_explicit`, set
+/// by `set_config`/`import_config`). The migrated value is persisted by
+/// the unconditional `save_json` in `AppCore::load` right after this.
+fn migrate_config(config: &mut Config) {
+    if !config.show_tray && !config.show_tray_explicit {
+        config.show_tray = true;
+    }
+}
+
 pub fn run() {
+    // Single instance (Windows): the first process owns a named mutex.
+    // Any later process signals the first one to show its search bar and
+    // exits before creating a window, so the launcher never runs twice
+    // in one session.
+    #[cfg(windows)]
+    {
+        if !single_instance::try_acquire() {
+            single_instance::signal_existing();
+            std::process::exit(0);
+        }
+    }
+
     let (data_dir, plugins_root) = resolve_data_dir();
     // Populate first-run defaults (embedded config/keywords/plugins)
     // before loading, so an installed app starts with the shipped
@@ -854,6 +894,10 @@ pub fn run() {
                     }
                 }
             }
+            // Watch for a second launch: it signals this instance and
+            // exits, and this listener summons the search bar.
+            #[cfg(windows)]
+            single_instance::spawn_show_listener(app.handle().clone());
             // Tray icon (spec §6.8): seven items. The four feature entries
             // are placeholders until those features exist; Settings,
             // Restart and Quit are functional.
@@ -965,6 +1009,24 @@ mod tests {
         assert!(parse_hotkey("Ctrl+F5").is_some());
         assert!(parse_hotkey("ctrl+space").is_some());
         assert!(parse_hotkey("Ctrl+Ctrl").is_none());
+    }
+
+    #[test]
+    fn migrate_config_restores_stale_tray_default_only_when_not_explicit() {
+        let mut stale = Config::default();
+        stale.show_tray = false;
+        stale.show_tray_explicit = false;
+        migrate_config(&mut stale);
+        assert!(
+            stale.show_tray,
+            "stale default should be migrated back to true"
+        );
+
+        let mut explicit_off = Config::default();
+        explicit_off.show_tray = false;
+        explicit_off.show_tray_explicit = true;
+        migrate_config(&mut explicit_off);
+        assert!(!explicit_off.show_tray, "explicit user choice must be kept");
     }
 
     #[test]

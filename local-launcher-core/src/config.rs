@@ -24,6 +24,12 @@ pub struct Config {
     /// Show a tray icon (spec §6.2).
     #[serde(default = "default_true")]
     pub show_tray: bool,
+    /// Set once the user has explicitly chosen to turn the tray off.
+    /// Startup migration uses this to tell a stale `show_tray:false`
+    /// written by an old first-run default apart from a deliberate
+    /// user choice.
+    #[serde(default)]
+    pub show_tray_explicit: bool,
     /// Default search mode when no trigger matches: "local" or "web".
     /// Tab switches the current mode and the value is remembered.
     #[serde(default = "default_search_mode")]
@@ -190,6 +196,7 @@ impl Default for Config {
             hide_on_blur: true,
             autostart: true,
             show_tray: true,
+            show_tray_explicit: false,
             default_search: default_search_mode(),
             remember_last_query: false,
             everything_ipc: true,
@@ -324,18 +331,24 @@ where
     T: Default + for<'de> Deserialize<'de>,
 {
     match fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str::<T>(&text) {
-            Ok(v) => v,
-            Err(_) => {
-                let stamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let backup = path.with_extension(format!("corrupt-{stamp}"));
-                let _ = fs::rename(path, backup);
-                T::default()
+        Ok(text) => {
+            // Tolerate a UTF-8 BOM: some editors/tools write one and
+            // serde_json rejects it, which used to move an otherwise
+            // valid config aside as "corrupt".
+            let text = text.trim_start_matches('\u{feff}');
+            match serde_json::from_str::<T>(text) {
+                Ok(v) => v,
+                Err(_) => {
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let backup = path.with_extension(format!("corrupt-{stamp}"));
+                    let _ = fs::rename(path, backup);
+                    T::default()
+                }
             }
-        },
+        }
         Err(_) => T::default(),
     }
 }
@@ -562,5 +575,29 @@ mod tests {
         assert_eq!(cfg.dir_filter.len(), 4);
         assert_eq!(cfg.dir_mappings.len(), 5);
         assert!(cfg.chat_enabled);
+    }
+
+    #[test]
+    fn utf8_bom_file_is_not_treated_as_corrupt() {
+        // A UTF-8 BOM before the JSON braces is common when configs are
+        // rewritten by editors or scripts. serde_json rejects the BOM,
+        // so it must be stripped instead of moving a valid file aside.
+        let dir = unique_test_dir("bom");
+        let path = dir.join("config.json");
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(br#"{"hotkey":"Ctrl+Space","show_tray":false}"#);
+        std::fs::write(&path, bytes).unwrap();
+        let cfg: Config = load_json_or_default(&path);
+        assert_eq!(cfg.hotkey, "Ctrl+Space");
+        assert!(!cfg.show_tray);
+        assert!(path.exists(), "BOM-prefixed file must not be moved away");
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("config.corrupt-"))
+            .collect();
+        assert!(backups.is_empty(), "expected no backup, got {backups:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

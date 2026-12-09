@@ -20,6 +20,12 @@ const INFINITE: u32 = 0xFFFF_FFFF;
 
 type Handle = *mut core::ffi::c_void;
 
+/// Owned by the first instance for its whole lifetime. `release()` is
+/// called just before the restart action spawns the replacement
+/// process, so the new instance can take the lock instead of being
+/// treated as a second instance and exiting.
+static mut MUTEX_HANDLE: Handle = std::ptr::null_mut();
+
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateMutexW(attrs: *mut core::ffi::c_void, initial_owner: i32, name: *const u16) -> Handle;
@@ -60,8 +66,22 @@ pub fn try_acquire() -> bool {
             false
         } else {
             // The first instance keeps the mutex handle open until the
-            // process exits (no CloseHandle on purpose).
+            // process exits (or until `release()` is called before a
+            // restart so the replacement process can acquire it).
+            MUTEX_HANDLE = mutex;
             true
+        }
+    }
+}
+
+/// Drop the single-instance lock. Used by the restart tray action just
+/// before spawning the replacement process; the replacement must be
+/// able to acquire the mutex even though this process is still alive.
+pub fn release() {
+    unsafe {
+        if !MUTEX_HANDLE.is_null() {
+            CloseHandle(MUTEX_HANDLE);
+            MUTEX_HANDLE = std::ptr::null_mut();
         }
     }
 }

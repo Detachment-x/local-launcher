@@ -41,19 +41,10 @@
     </div>
     <nav id="settings-tabs" class="tabs"></nav>
     <div id="settings-pages" class="pages">
-      <section class="page" data-page="help"></section>
-
-      <section class="page" data-page="features">
-        <h2>功能开关</h2>
-        <label><input id="cfg-quick-launch" type="checkbox" /> 快捷启动</label>
-        <p class="note">开启后，空输入框会直接显示钉选网格；关闭时输入 ff 仍然可用。</p>
-        <label><input id="cfg-four-sides" type="checkbox" /> 四边框</label>
-        <label><input id="cfg-navigation" type="checkbox" /> 综合导航</label>
-        <label><input id="cfg-chat-enabled" type="checkbox" /> 聊天传输</label>
-      </section>
-
       <section class="page" data-page="general">
         <h2>通用</h2>
+        <label><input id="cfg-quick-launch" type="checkbox" /> 快捷启动</label>
+        <p class="note">开启后，空输入框会直接显示钉选网格；关闭时输入 ff 仍然可用。</p>
         <label><input id="cfg-autostart" type="checkbox" /> 开机启动</label>
         <p id="autostart-state" class="note"></p>
         <label>唤出快捷键 <input id="cfg-hotkey" type="text" /></label>
@@ -66,7 +57,6 @@
           </select>
         </label>
         <p class="note">Tab 切换网络/本地后会记住上次状态。</p>
-        <label><input id="cfg-quick-switch-at" type="checkbox" /> 快速切换：@ 到聊天/传文件模式</label>
         <label><input id="cfg-quick-switch-tab" type="checkbox" /> 快速切换：Tab 切换网络/本地搜索</label>
         <label><input id="cfg-hide-on-blur" type="checkbox" /> 失去焦点时隐藏</label>
         <label><input id="cfg-show-tray" type="checkbox" /> 显示托盘图标</label>
@@ -85,29 +75,6 @@
           <button id="reset-default-btn" type="button">恢复默认设置</button>
         </div>
         <p class="note">配置只保存在本机用户目录，不上传、不云同步。</p>
-      </section>
-
-      <section class="page" data-page="chat">
-        <h2>聊天传输</h2>
-        <p class="note">本页只保存设置值，聊天传输功能暂未实现。</p>
-        <label><input id="cfg-chat-switch" type="checkbox" /> 开启聊天传输（重启生效）</label>
-        <label>单聊主题
-          <select id="cfg-chat-theme-single">
-            <option value="black">黑色</option>
-            <option value="white">白色</option>
-          </select>
-        </label>
-        <label>群聊主题
-          <select id="cfg-chat-theme-group">
-            <option value="black">黑色</option>
-            <option value="white">白色</option>
-          </select>
-        </label>
-        <label><input id="cfg-chat-enter-send" type="checkbox" /> 回车键发送消息</label>
-        <label>文件接收目录 <input id="cfg-chat-receive-dir" type="text" /></label>
-        <label><input id="cfg-chat-video" type="checkbox" /> 小视频以消息发送</label>
-        <label><input id="cfg-chat-animation" type="checkbox" /> 窗口动画</label>
-        <button id="chat-clear-cache" type="button">清理缓存</button>
       </section>
 
       <section class="page" data-page="web">
@@ -138,8 +105,6 @@
           </select>
         </label>
         <label><input id="cfg-ctrl-enter-dir" type="checkbox" /> Ctrl+回车 打开所在目录</label>
-        <label><input id="cfg-arrow-dir" type="checkbox" /> 左右方向键 进退目录</label>
-        <label><input id="cfg-ctrl-preview" type="checkbox" /> 按住 Ctrl 快速预览</label>
 
         <h3>目录映射</h3>
         <p class="note">输入关键字直接进入对应位置。/ 和 ~ 是固定项。</p>
@@ -156,13 +121,6 @@
         <button id="save-filter-btn" type="button">保存过滤表</button>
       </section>
 
-      <section class="page" data-page="miniapps">
-        <h2>小程序</h2>
-        <p class="note">查看全部小程序的触发词是 xcx。以下小程序暂未接入功能。</p>
-        <div id="miniapp-list" class="miniapp-list"></div>
-      </section>
-
-      <section class="page" data-page="skin"></section>
     </div>
     <p id="status" class="status"></p>
   </main>

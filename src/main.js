@@ -20,7 +20,7 @@ let gridMode = false;
 let searchMode = "web"; // toggled with Tab; initial value comes from state.config.default_search
 let debounce = null;
 let composing = false;
-let activeTab = "features";
+let activeTab = "general";
 
 // Graphical calculator state (shown when the input is exactly "=").
 let calcExpr = "";
@@ -29,20 +29,9 @@ let calcError = false;
 let calcJustEvaluated = false;
 
 const TABS = [
-  { id: "help", label: "使用帮助" },
-  { id: "features", label: "功能开关" },
   { id: "general", label: "通用" },
-  { id: "chat", label: "聊天传输" },
   { id: "web", label: "网络搜索" },
   { id: "local", label: "本地搜索" },
-  { id: "miniapps", label: "小程序" },
-  { id: "skin", label: "皮肤" },
-];
-
-const MINIAPPS = [
-  "小程序", "快捷启动", "截图", "综合导航", "百度网盘解析", "文件夹切换",
-  "浏览器收藏", "类型筛选", "计算器", "QQ 联系人", "词典", "火柴记事本",
-  "火柴剪贴板", "系统命令", "终端", "快递查询", "二维码生成器", "天气",
 ];
 
 // Simple inline icons for the highlighted row actions (own drawing).
@@ -123,26 +112,13 @@ async function refreshState() {
   setChecked("cfg-show-tray", c.show_tray);
   setVal("cfg-default-search", c.default_search);
   setVal("cfg-settings-keyword", c.settings_keyword);
-  setChecked("cfg-quick-switch-at", c.quick_switch_at);
   setChecked("cfg-quick-switch-tab", c.quick_switch_tab);
   setChecked("cfg-quick-launch", c.quick_launch_enabled);
-  setChecked("cfg-four-sides", c.four_sides_enabled);
-  setChecked("cfg-navigation", c.navigation_enabled);
-  setChecked("cfg-chat-enabled", c.chat_enabled);
-  setChecked("cfg-chat-switch", c.chat_enabled);
-  setVal("cfg-chat-theme-single", c.chat_theme_single);
-  setVal("cfg-chat-theme-group", c.chat_theme_group);
-  setChecked("cfg-chat-enter-send", c.chat_enter_send);
-  setVal("cfg-chat-receive-dir", c.chat_receive_dir);
-  setChecked("cfg-chat-video", c.chat_short_video_as_message);
-  setChecked("cfg-chat-animation", c.chat_window_animation);
   setChecked("cfg-search-suggestions", c.search_suggestions);
   setVal("cfg-browser", c.browser);
   setChecked("cfg-case-sensitive", c.case_sensitive);
   setVal("cfg-dir-display", c.dir_display);
   setChecked("cfg-ctrl-enter-dir", c.ctrl_enter_opens_dir);
-  setChecked("cfg-arrow-dir", c.arrow_keys_navigate_dir);
-  setChecked("cfg-ctrl-preview", c.ctrl_preview);
   setVal("cfg-monitor-mode", c.monitor_mode);
   el("autostart-state").textContent = state.autostart_registered
     ? "开机启动：已在系统注册（Windows Run 键）"
@@ -152,7 +128,6 @@ async function refreshState() {
   renderTriggerTable();
   renderDirMapTable();
   renderFilters();
-  renderMiniapps();
   if (state.conflicts && state.conflicts.length) {
     statusEl.textContent = "触发词冲突：" + state.conflicts
       .map((x) => `${x.trigger}（${x.first} vs ${x.second}）`).join("；");
@@ -169,26 +144,13 @@ async function saveSettings() {
   c.show_tray = checked("cfg-show-tray");
   c.default_search = val("cfg-default-search");
   c.settings_keyword = val("cfg-settings-keyword");
-  c.quick_switch_at = checked("cfg-quick-switch-at");
   c.quick_switch_tab = checked("cfg-quick-switch-tab");
   c.quick_launch_enabled = checked("cfg-quick-launch");
-  c.four_sides_enabled = checked("cfg-four-sides");
-  c.navigation_enabled = checked("cfg-navigation");
-  c.chat_enabled = checked("cfg-chat-enabled");
-  setChecked("cfg-chat-switch", c.chat_enabled);
-  c.chat_theme_single = val("cfg-chat-theme-single");
-  c.chat_theme_group = val("cfg-chat-theme-group");
-  c.chat_enter_send = checked("cfg-chat-enter-send");
-  c.chat_receive_dir = val("cfg-chat-receive-dir");
-  c.chat_short_video_as_message = checked("cfg-chat-video");
-  c.chat_window_animation = checked("cfg-chat-animation");
   c.search_suggestions = checked("cfg-search-suggestions");
   c.browser = val("cfg-browser");
   c.case_sensitive = checked("cfg-case-sensitive");
   c.dir_display = val("cfg-dir-display");
   c.ctrl_enter_opens_dir = checked("cfg-ctrl-enter-dir");
-  c.arrow_keys_navigate_dir = checked("cfg-arrow-dir");
-  c.ctrl_preview = checked("cfg-ctrl-preview");
   c.monitor_mode = val("cfg-monitor-mode");
   await invoke("set_config", { config: c });
   await refreshState();
@@ -200,7 +162,7 @@ function showSettings(tab) {
   refreshState().then(() => {
     el("search-view").hidden = true;
     el("settings-view").hidden = false;
-    activateTab(tab || "features");
+    activateTab(tab || "general");
     syncSettingsHeight();
   });
 }
@@ -397,11 +359,6 @@ async function saveFilters() {
   }
 }
 
-function renderMiniapps() {
-  el("miniapp-list").innerHTML = MINIAPPS
-    .map((n) => `<div class="miniapp-item">${n}</div>`)
-    .join("");
-}
 
 // ---- Row rendering ---- //
 
@@ -889,7 +846,7 @@ for (const id of ["pin-name", "pin-path"]) {
   });
 }
 
-el("grid-gear").addEventListener("click", () => { showSettings("features"); });
+el("grid-gear").addEventListener("click", () => { showSettings("general"); });
 
 // ---- Settings events ---- //
 
@@ -898,23 +855,13 @@ el("back-btn") && el("back-btn").remove(); // no back button in the new layout
 const SAVE_IDS = [
   "cfg-hotkey", "cfg-max-results", "cfg-display-results", "cfg-hide-on-blur",
   "cfg-autostart", "cfg-show-tray", "cfg-default-search", "cfg-settings-keyword",
-  "cfg-quick-switch-at", "cfg-quick-switch-tab", "cfg-quick-launch",
-  "cfg-four-sides", "cfg-navigation", "cfg-chat-enabled",
-  "cfg-chat-theme-single", "cfg-chat-theme-group", "cfg-chat-enter-send",
-  "cfg-chat-receive-dir", "cfg-chat-video", "cfg-chat-animation",
+  "cfg-quick-switch-tab", "cfg-quick-launch",
   "cfg-search-suggestions", "cfg-browser", "cfg-case-sensitive", "cfg-dir-display",
-  "cfg-ctrl-enter-dir", "cfg-arrow-dir", "cfg-ctrl-preview", "cfg-monitor-mode",
+  "cfg-ctrl-enter-dir", "cfg-monitor-mode",
 ];
 for (const id of SAVE_IDS) {
-  el(id).addEventListener("change", () => {
-    if (id === "cfg-chat-switch") return;
-    saveSettings();
-  });
+  el(id).addEventListener("change", saveSettings);
 }
-el("cfg-chat-switch").addEventListener("change", () => {
-  setChecked("cfg-chat-enabled", checked("cfg-chat-switch"));
-  saveSettings();
-});
 
 el("save-triggers-btn").addEventListener("click", saveTriggers);
 el("save-dir-map-btn").addEventListener("click", saveDirMap);
@@ -958,14 +905,10 @@ el("reset-position-btn").addEventListener("click", async () => {
   } catch (_) { /* ignore */ }
 });
 
-el("chat-clear-cache").addEventListener("click", () => {
-  statusEl.textContent = "清理缓存功能暂未实现";
-});
-
 // Tray menu "Settings" asks the shell to open the settings view.
 if (window.__TAURI__ && window.__TAURI__.event) {
   window.__TAURI__.event.listen("open-settings", () => {
-    showSettings("features");
+    showSettings("general");
   });
 }
 

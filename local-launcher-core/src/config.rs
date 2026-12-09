@@ -62,9 +62,6 @@ pub struct Config {
     /// Keyword that opens the settings entry row (spec §6.2).
     #[serde(default = "default_settings_keyword")]
     pub settings_keyword: String,
-    /// Quick switch `@` -> chat/transfer mode (value only, not implemented).
-    #[serde(default = "default_true")]
-    pub quick_switch_at: bool,
     /// Quick switch Tab -> network/local search (spec §6.2).
     #[serde(default = "default_true")]
     pub quick_switch_tab: bool,
@@ -86,12 +83,6 @@ pub struct Config {
     /// Ctrl+Enter opens the highlighted item's containing folder.
     #[serde(default = "default_true")]
     pub ctrl_enter_opens_dir: bool,
-    /// Left/right arrow keys navigate in/out of directories.
-    #[serde(default = "default_true")]
-    pub arrow_keys_navigate_dir: bool,
-    /// Hold Ctrl to quickly preview local items (spec §6.5).
-    #[serde(default = "default_true")]
-    pub ctrl_preview: bool,
     /// Suffix filter, `*.ext` entries separated by `|` (spec §2.4).
     #[serde(default = "default_suffix_filter")]
     pub suffix_filter: String,
@@ -101,33 +92,6 @@ pub struct Config {
     /// Custom directory mappings (spec §6.5): keyword -> path.
     #[serde(default = "default_dir_mappings")]
     pub dir_mappings: Vec<DirMapping>,
-    /// Feature switch: four-side frame (value only, not implemented).
-    #[serde(default)]
-    pub four_sides_enabled: bool,
-    /// Feature switch: comprehensive navigation (value only).
-    #[serde(default)]
-    pub navigation_enabled: bool,
-    /// Chat/transfer switch (value only, not implemented).
-    #[serde(default = "default_true")]
-    pub chat_enabled: bool,
-    /// Chat single-chat theme: "black" | "white".
-    #[serde(default = "default_theme_single")]
-    pub chat_theme_single: String,
-    /// Chat group-chat theme: "black" | "white".
-    #[serde(default = "default_theme_group")]
-    pub chat_theme_group: String,
-    /// Enter sends chat messages (value only).
-    #[serde(default = "default_true")]
-    pub chat_enter_send: bool,
-    /// Chat file receive directory (value only).
-    #[serde(default = "default_chat_receive_dir")]
-    pub chat_receive_dir: String,
-    /// Send short videos as chat messages (value only, unchecked).
-    #[serde(default)]
-    pub chat_short_video_as_message: bool,
-    /// Chat window animation (value only).
-    #[serde(default = "default_true")]
-    pub chat_window_animation: bool,
     /// Which monitor shows the search bar: "mouse" | "primary".
     #[serde(default = "default_monitor_mode")]
     pub monitor_mode: String,
@@ -160,15 +124,6 @@ fn default_browser() -> String {
 }
 fn default_dir_display() -> String {
     "always".to_string()
-}
-fn default_theme_single() -> String {
-    "black".to_string()
-}
-fn default_theme_group() -> String {
-    "white".to_string()
-}
-fn default_chat_receive_dir() -> String {
-    r"C:\Users\Detach\Desktop".to_string()
 }
 fn default_monitor_mode() -> String {
     "mouse".to_string()
@@ -206,7 +161,6 @@ impl Default for Config {
             double_ctrl_interval_ms: default_double_ctrl_interval_ms(),
             quick_launch_enabled: false,
             settings_keyword: default_settings_keyword(),
-            quick_switch_at: true,
             quick_switch_tab: true,
             display_results: default_display_results(),
             search_suggestions: true,
@@ -214,20 +168,9 @@ impl Default for Config {
             case_sensitive: false,
             dir_display: default_dir_display(),
             ctrl_enter_opens_dir: true,
-            arrow_keys_navigate_dir: true,
-            ctrl_preview: true,
             suffix_filter: default_suffix_filter(),
             dir_filter: default_dir_filter(),
             dir_mappings: default_dir_mappings(),
-            four_sides_enabled: false,
-            navigation_enabled: false,
-            chat_enabled: true,
-            chat_theme_single: default_theme_single(),
-            chat_theme_group: default_theme_group(),
-            chat_enter_send: true,
-            chat_receive_dir: default_chat_receive_dir(),
-            chat_short_video_as_message: false,
-            chat_window_animation: true,
             monitor_mode: default_monitor_mode(),
         }
     }
@@ -429,7 +372,6 @@ mod tests {
         assert!(cfg.double_ctrl_enabled);
         assert_eq!(cfg.double_ctrl_interval_ms, 379);
         assert_eq!(cfg.settings_keyword, "ss");
-        assert!(cfg.quick_switch_at);
         assert!(cfg.quick_switch_tab);
         assert_eq!(cfg.display_results, 9);
         assert!(cfg.search_suggestions);
@@ -437,8 +379,6 @@ mod tests {
         assert!(!cfg.case_sensitive);
         assert_eq!(cfg.dir_display, "always");
         assert!(cfg.ctrl_enter_opens_dir);
-        assert!(cfg.arrow_keys_navigate_dir);
-        assert!(cfg.ctrl_preview);
         assert_eq!(
             cfg.suffix_filter,
             "*.lnk|*.sdf|*.tlg|*.tlg.1|*.tlg.2|*.tlg.3|*.dll"
@@ -453,15 +393,6 @@ mod tests {
             ]
         );
         assert_eq!(cfg.dir_mappings.len(), 5);
-        assert!(!cfg.four_sides_enabled);
-        assert!(!cfg.navigation_enabled);
-        assert!(cfg.chat_enabled);
-        assert_eq!(cfg.chat_theme_single, "black");
-        assert_eq!(cfg.chat_theme_group, "white");
-        assert!(cfg.chat_enter_send);
-        assert_eq!(cfg.chat_receive_dir, r"C:\Users\Detach\Desktop");
-        assert!(!cfg.chat_short_video_as_message);
-        assert!(cfg.chat_window_animation);
         assert_eq!(cfg.monitor_mode, "mouse");
     }
 
@@ -574,7 +505,6 @@ mod tests {
         assert_eq!(cfg.browser, "edge");
         assert_eq!(cfg.dir_filter.len(), 4);
         assert_eq!(cfg.dir_mappings.len(), 5);
-        assert!(cfg.chat_enabled);
     }
 
     #[test]

@@ -898,9 +898,8 @@ pub fn run() {
             // exits, and this listener summons the search bar.
             #[cfg(windows)]
             single_instance::spawn_show_listener(app.handle().clone());
-            // Tray icon (spec §6.8): seven items. The four feature entries
-            // are placeholders until those features exist; Settings,
-            // Restart and Quit are functional.
+            // Tray icon: only the three working actions. Settings,
+            // Restart and Quit are the only items the shell supports.
             let show_tray = app
                 .try_state::<CoreState>()
                 .map(|s| s.0.lock().unwrap().config.show_tray)
@@ -908,23 +907,11 @@ pub fn run() {
             if show_tray {
                 use tauri::menu::{MenuBuilder, MenuItemBuilder};
                 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-                let skin_center = MenuItemBuilder::with_id("skin-center", "皮肤中心").build(app)?;
-                let skin_maker = MenuItemBuilder::with_id("skin-maker", "皮肤制作工具").build(app)?;
-                let help = MenuItemBuilder::with_id("help", "使用帮助").build(app)?;
-                let official_group = MenuItemBuilder::with_id("official-group", "官方群").build(app)?;
                 let settings = MenuItemBuilder::with_id("settings", "设置").build(app)?;
                 let restart = MenuItemBuilder::with_id("restart", "重新启动").build(app)?;
                 let quit = MenuItemBuilder::with_id("quit", "退出").build(app)?;
                 let menu = MenuBuilder::new(app)
-                    .items(&[
-                        &skin_center,
-                        &skin_maker,
-                        &help,
-                        &official_group,
-                        &settings,
-                        &restart,
-                        &quit,
-                    ])
+                    .items(&[&settings, &restart, &quit])
                     .build()?;
                 // Tray needs an explicit icon; use the bundled default icon.
                 let icon = app
@@ -945,12 +932,19 @@ pub fn run() {
                             }
                         }
                         "restart" => {
+                            // Release the single-instance lock first, or
+                            // the replacement process starts while this
+                            // one still owns the mutex, gets treated as
+                            // a second instance, and exits before this
+                            // process does (leaving no process at all).
+                            #[cfg(windows)]
+                            single_instance::release();
                             if let Ok(exe) = std::env::current_exe() {
                                 let _ = std::process::Command::new(exe).spawn();
                             }
-                            app.exit(0);
+                            std::process::exit(0);
                         }
-                        "quit" => app.exit(0),
+                        "quit" => std::process::exit(0),
                         _ => {}
                     })
                     .on_tray_icon_event(|tray, event| {

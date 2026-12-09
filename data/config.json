@@ -13,7 +13,6 @@
   "double_ctrl_interval_ms": 379,
   "quick_launch_enabled": false,
   "settings_keyword": "ss",
-  "quick_switch_at": true,
   "quick_switch_tab": true,
   "display_results": 9,
   "search_suggestions": true,
@@ -21,8 +20,6 @@
   "case_sensitive": false,
   "dir_display": "always",
   "ctrl_enter_opens_dir": true,
-  "arrow_keys_navigate_dir": true,
-  "ctrl_preview": true,
   "suffix_filter": "*.lnk|*.sdf|*.tlg|*.tlg.1|*.tlg.2|*.tlg.3|*.dll",
   "dir_filter": [
     "C:\\WINDOWS",
@@ -52,14 +49,5 @@
       "path": ""
     }
   ],
-  "four_sides_enabled": false,
-  "navigation_enabled": false,
-  "chat_enabled": true,
-  "chat_theme_single": "black",
-  "chat_theme_group": "white",
-  "chat_enter_send": true,
-  "chat_receive_dir": "C:\\Users\\Detach\\Desktop",
-  "chat_short_video_as_message": false,
-  "chat_window_animation": true,
   "monitor_mode": "mouse"
 }

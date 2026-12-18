@@ -1,0 +1,83 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: build and publish Windows release
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Check Python (plugin tests need it)
+        run: python --version
+
+      - name: Verify tag matches app version
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart("v")
+          $config = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          if ($config.version -ne $version) {
+            throw "Tag $env:GITHUB_REF_NAME does not match tauri.conf.json version $($config.version)"
+          }
+          Write-Host "Releasing Local Launcher $version"
+
+      - name: Full workspace tests (core + Tauri shell)
+        run: cargo test --workspace
+
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2"
+
+      - name: Build the app (installer bundle)
+        run: cargo tauri build
+
+      - name: Prepare release assets
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart("v")
+          $assetDir = "release-assets"
+          New-Item -ItemType Directory -Force -Path $assetDir | Out-Null
+
+          $msi = @(Get-ChildItem "target/release/bundle/msi" -Filter "*.msi" -File)
+          $setup = @(Get-ChildItem "target/release/bundle/nsis" -Filter "*-setup.exe" -File)
+          if ($msi.Count -ne 1) { throw "Expected exactly one MSI, found $($msi.Count)" }
+          if ($setup.Count -ne 1) { throw "Expected exactly one NSIS setup exe, found $($setup.Count)" }
+          if (-not (Test-Path "target/release/local-launcher.exe")) {
+            throw "Missing target/release/local-launcher.exe"
+          }
+
+          Copy-Item $msi[0].FullName (Join-Path $assetDir $msi[0].Name)
+          Copy-Item $setup[0].FullName (Join-Path $assetDir $setup[0].Name)
+          Copy-Item "target/release/local-launcher.exe" (Join-Path $assetDir "local-launcher_${version}_x64.exe")
+
+          $lines = Get-ChildItem $assetDir -File |
+            Sort-Object Name |
+            ForEach-Object {
+              $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($_.Name)"
+            }
+          Set-Content -Path (Join-Path $assetDir "SHA256SUMS.txt") -Value $lines -Encoding ascii
+          Get-ChildItem $assetDir -File | Sort-Object Name | Format-Table Name, Length -AutoSize
+          Get-Content (Join-Path $assetDir "SHA256SUMS.txt")
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $assets = @(Get-ChildItem "release-assets" -File | Sort-Object Name | ForEach-Object { $_.FullName })
+          $notes = ".github/release-notes/$env:GITHUB_REF_NAME.md"
+          if (Test-Path $notes) {
+            gh release create $env:GITHUB_REF_NAME @assets --title "Local Launcher $env:GITHUB_REF_NAME" --notes-file $notes --verify-tag
+          } else {
+            gh release create $env:GITHUB_REF_NAME @assets --title "Local Launcher $env:GITHUB_REF_NAME" --generate-notes --verify-tag
+          }
